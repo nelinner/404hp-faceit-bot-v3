@@ -1,833 +1,1610 @@
-# main.py — 404hp FACEIT (с миграцией старых игроков)
-import asyncio, logging, sqlite3, hashlib, secrets, random, os
+import asyncio
+import logging
+import random
+import aiosqlite
+import os
+import tempfile
+import requests
+import traceback
 from datetime import datetime, timedelta
-from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from io import BytesIO
+
+import matplotlib
+matplotlib.use('Agg')  # Headless режим
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+import numpy as np
+from PIL import Image, ImageFont, ImageDraw
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton, FSInputFile
+)
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.enums import ChatMemberStatus
+from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
-# ---------- КОНФИГУРАЦИЯ ----------
-TOKEN = "8254209430:AAHzRRGSOrMcie5JRj5DkmuUQIJK8d3ohTg"
-PROJECT_NAME = "404hp FACEIT"
-CHANNEL_ID = "@hp404faceit"
-HEAD_ADMIN_USERNAME = "nelinner"
-DB_NAME = "faceit_data.db"
-OLD_DB_NAME = "404hp_faceit.db"   # имя старой базы (если есть)
+# ==================== КОНФИГУРАЦИЯ ====================
+BOT_TOKEN = "8342407843:AAGi_e-DmYarz8DsVWxqKs1O3xGS7mbh5Oo"
+CHANNEL_USERNAME = "@testhp404bot"
+SHOP_BOT = "@hp404shopbot"
+CHAT_LINK = "https://t.me/hpfaceitchat"
+NEWS_CHANNEL = "@hp404news"
+LEADER_USERNAME = "nelinner"
+DB_NAME = "faceit.db"
 
-# Старые базы, которые можно смело удалить (уже не нужны)
-for f in ["404hp_faceit_v2.db", "database.db", "404hp_faceit_new.db"]:
-    if os.path.exists(f):
-        try: os.remove(f)
-        except: pass
+MAPS = ["Dune", "Province", "Sandstone", "Hanami", "Rust", "Prison", "Breeze",
+        "Bridge", "Pool", "Cableway", "Pipeline", "Village", "Arena"]
 
-# Изображения
-MAIN_MENU_IMAGE = "https://ibb.co/yczGh1yQ"
-REGISTRATION_IMAGE = "https://ibb.co/SD6Sz7Tf"
-LEADERBOARD_IMAGE = "https://ibb.co/spHJL8t7"
-LOBBY_CREATE_IMAGE = "https://ibb.co/FLk3W6KR"
-
-ROLE_NAMES = {
-    'player': '🎮 Игрок',
-    'premium': '⭐ Premium',
-    'admin': '🛡 Админ',
-    'director': '⚡ Руководитель'
+MAP_IMAGES = {
+    "Dune": "https://i.ibb.co/qYRzXhvH/dune.png",
+    "Province": "https://i.ibb.co/rfm56cRm/province.png",
+    "Sandstone": "https://i.ibb.co/5W8tW0D1/sandstone.png",
+    "Hanami": "https://i.ibb.co/Y7zNwp6r/hanami.png",
+    "Rust": "https://i.ibb.co/gLyjnXQ8/rust.png",
+    "Prison": "https://i.ibb.co/QF6ZL1ww/prison.png",
+    "Breeze": "https://i.ibb.co/7J66n9dN/breeze.png",
+    "Bridge": "https://i.ibb.co/qYRzXhvH/dune.png",
+    "Pool": "https://i.ibb.co/rfm56cRm/province.png",
+    "Cableway": "https://i.ibb.co/5W8tW0D1/sandstone.png",
+    "Pipeline": "https://i.ibb.co/Y7zNwp6r/hanami.png",
+    "Village": "https://i.ibb.co/gLyjnXQ8/rust.png",
+    "Arena": "https://i.ibb.co/7J66n9dN/breeze.png"
 }
 
-logging.basicConfig(level=logging.INFO)
-bot = Bot(token=TOKEN)
-dp = Dispatcher(storage=MemoryStorage())
+# ==================== БАЗА ДАННЫХ ====================
+async def init_db():
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                nickname TEXT,
+                game_id TEXT,
+                elo INTEGER DEFAULT 1000
+            );
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id INTEGER PRIMARY KEY,
+                role TEXT DEFAULT 'admin'
+            );
+            CREATE TABLE IF NOT EXISTS bans (
+                user_id INTEGER PRIMARY KEY,
+                reason TEXT,
+                banned_until TEXT
+            );
+            CREATE TABLE IF NOT EXISTS lobbies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                host_id INTEGER,
+                format TEXT,
+                map TEXT,
+                status TEXT DEFAULT 'open',
+                message_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS lobby_players (
+                lobby_id INTEGER,
+                user_id INTEGER,
+                team INTEGER DEFAULT 0,
+                PRIMARY KEY (lobby_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                type TEXT,
+                content TEXT,
+                status TEXT DEFAULT 'open',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS matches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lobby_id INTEGER,
+                result_data TEXT,
+                screenshot_id TEXT,
+                played_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        for col, col_def in [
+            ("premium", "INTEGER DEFAULT 0"),
+            ("verified", "INTEGER DEFAULT 0"),
+            ("frame", "TEXT DEFAULT ''"),
+            ("banner", "TEXT DEFAULT ''"),
+            ("color_nick", "TEXT DEFAULT ''"),
+            ("matches_played", "INTEGER DEFAULT 0"),
+            ("kills", "INTEGER DEFAULT 0"),
+            ("deaths", "INTEGER DEFAULT 0"),
+            ("avatar_path", "TEXT DEFAULT ''"),
+            ("avatar_file_id", "TEXT DEFAULT ''")
+        ]:
+            try:
+                await db.execute(f"ALTER TABLE users ADD COLUMN {col} {col_def}")
+            except:
+                pass
+        await db.commit()
 
-# ---------- БАЗА ДАННЫХ С МИГРАЦИЕЙ ----------
-def get_db():
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
-    return conn
+# ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ====================
+async def check_subscription(bot: Bot, user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(CHANNEL_USERNAME, user_id)
+        return member.status not in ['left', 'kicked']
+    except:
+        return False
 
-def init_db():
-    # Миграция из старой базы, если она есть
-    if os.path.exists(OLD_DB_NAME):
-        print("🔍 Найдена старая база, переношу игроков...")
+async def get_elo_rank(user_id: int) -> tuple:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT elo FROM users WHERE user_id = ?", (user_id,))
+        row = await cursor.fetchone()
+        if not row:
+            return 0, 0
+        elo = row[0]
+        cursor = await db.execute("SELECT COUNT(*) FROM users WHERE elo > ?", (elo,))
+        better = await cursor.fetchone()
+        rank = better[0] + 1
+        return elo, rank
+
+async def is_admin(user_id: int) -> bool:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT role FROM admins WHERE user_id = ?", (user_id,))
+        return await cursor.fetchone() is not None
+
+async def is_leader(user_id: int) -> bool:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT role FROM admins WHERE user_id = ? AND role = 'leader'", (user_id,))
+        return await cursor.fetchone() is not None
+
+async def is_banned(user_id: int) -> bool:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT banned_until FROM bans WHERE user_id = ?", (user_id,))
+        row = await cursor.fetchone()
+        if not row:
+            return False
+        banned_until = row[0]
+        if banned_until == "permanent":
+            return True
         try:
-            old_conn = sqlite3.connect(OLD_DB_NAME)
-            old_conn.row_factory = sqlite3.Row
-            old_players = old_conn.execute("SELECT * FROM players").fetchall()
-            new_conn = get_db()
-            # Создаём таблицу, если ещё нет
-            create_tables(new_conn)
-            for p in old_players:
-                try:
-                    new_conn.execute("""
-                        INSERT INTO players (id, nick, pw, salt, elo, rank, role, matches, wins, losses, wr, reg, banned, ban_till, prem_till)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    """, (
-                        p['id'], p['nick'], p['pw'], p['salt'], p['elo'], p['rank'], p['role'],
-                        p['matches'], p['wins'], p['losses'], p['wr'], p['reg'],
-                        p['banned'], p.get('ban_till'), p.get('prem_till')
-                    ))
-                except sqlite3.IntegrityError:
-                    pass   # такой игрок уже есть – пропускаем
-            new_conn.commit()
-            new_conn.close()
-            old_conn.close()
-            os.rename(OLD_DB_NAME, OLD_DB_NAME + ".backup")
-            print("✅ Игроки перенесены, старая база переименована в .backup")
-        except Exception as e:
-            print(f"❌ Ошибка миграции: {e}")
-    else:
-        conn = get_db()
-        create_tables(conn)
-        conn.close()
+            until = datetime.fromisoformat(banned_until)
+            if until > datetime.now():
+                return True
+            else:
+                await db.execute("DELETE FROM bans WHERE user_id = ?", (user_id,))
+                await db.commit()
+                return False
+        except:
+            return False
 
-def create_tables(conn):
-    c = conn.cursor()
-    c.execute("""CREATE TABLE IF NOT EXISTS players (
-        id INTEGER PRIMARY KEY, nick TEXT UNIQUE, pw TEXT, salt TEXT,
-        elo INT DEFAULT 0, rank TEXT DEFAULT '🎯 Level 1',
-        role TEXT DEFAULT 'player', matches INT DEFAULT 0,
-        wins INT DEFAULT 0, losses INT DEFAULT 0, wr REAL DEFAULT 0,
-        reg TEXT, banned INT DEFAULT 0, ban_till TEXT, prem_till TEXT
-    )""")
-    c.execute("""CREATE TABLE IF NOT EXISTS rooms (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, creator INT, code TEXT,
-        map TEXT, max INT DEFAULT 10, now INT DEFAULT 1,
-        status TEXT DEFAULT 'open', msg_id INT, finished INT DEFAULT 0
-    )""")
-    c.execute("""CREATE TABLE IF NOT EXISTS room_players (
-        room INT, pid INT, nick TEXT, role TEXT, pos INT
-    )""")
-    c.execute("""CREATE TABLE IF NOT EXISTS teams (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, room INT, side TEXT
-    )""")
-    c.execute("""CREATE TABLE IF NOT EXISTS team_players (
-        team INT, pid INT, nick TEXT, elo INT, pos INT
-    )""")
-    c.execute("""CREATE TABLE IF NOT EXISTS bans (
-        pid INT, till TEXT, reason TEXT, admin TEXT
-    )""")
-    # Добавляем недостающие столбцы, если таблицы уже были
-    try:
-        c.execute("ALTER TABLE rooms ADD COLUMN finished INTEGER DEFAULT 0")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        c.execute("ALTER TABLE players ADD COLUMN prem_till TEXT")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        c.execute("ALTER TABLE players ADD COLUMN ban_till TEXT")
-    except sqlite3.OperationalError:
-        pass
-    conn.commit()
+async def get_admin_ids() -> list:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT user_id FROM admins")
+        return [row[0] for row in await cursor.fetchall()]
 
-# ---------- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ----------
-def hash_pw(pw, salt=None):
-    if not salt: salt = secrets.token_hex(16)
-    return hashlib.sha256((pw+salt).encode()).hexdigest(), salt
+async def db_get_account(user_id: int) -> dict | None:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT nickname, game_id, avatar_file_id FROM users WHERE user_id=?", (user_id,))
+        row = await cursor.fetchone()
+        if row:
+            return {"nickname": row[0], "game_id": row[1], "avatar_file_id": row[2]}
+        return None
 
-def check_pw(pw, salt, h): 
-    return hashlib.sha256((pw+salt).encode()).hexdigest() == h
+async def db_get_player(user_id: int) -> dict | None:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT elo, kills, deaths, matches_played, premium, verified FROM users WHERE user_id=?", (user_id,))
+        row = await cursor.fetchone()
+        if row:
+            return {
+                "elo": row[0],
+                "kills": row[1],
+                "deaths": row[2],
+                "matches_played": row[3],
+                "premium": row[4],
+                "verified": row[5],
+                "wins": 0,
+                "losses": 0
+            }
+        return None
 
-def get_rank(elo):
-    if elo<200: return "🎯 Level 1"
-    if elo<400: return "🎯 Level 2"
-    if elo<600: return "🎯 Level 3"
-    if elo<800: return "🎯 Level 4"
-    if elo<1000: return "🎯 Level 5"
-    if elo<1200: return "🎯 Level 6"
-    if elo<1400: return "💎 Level 7"
-    if elo<1600: return "👑 Level 8"
-    if elo<1800: return "🌟 Level 9"
-    return "⚡ Level 10"
+async def is_premium(user_id: int) -> bool:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT premium FROM users WHERE user_id=?", (user_id,))
+        row = await cursor.fetchone()
+        return row[0] == 1 if row else False
 
-def gen_code(): return secrets.token_hex(4).upper()
+async def is_verified(user_id: int) -> bool:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT verified FROM users WHERE user_id=?", (user_id,))
+        row = await cursor.fetchone()
+        return row[0] == 1 if row else False
 
-async def check_sub(uid):
-    try:
-        m = await bot.get_chat_member(CHANNEL_ID, uid)
-        return m.status in [ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR]
-    except: return False
+async def find_user_by_nickname(nickname: str) -> int | None:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT user_id FROM users WHERE nickname=?", (nickname,))
+        row = await cursor.fetchone()
+        return row[0] if row else None
 
-def find_player(query: str):
-    """Ищет игрока по ID (число) или по нику (текст)"""
-    conn = get_db()
-    if query.isdigit():
-        p = conn.execute("SELECT * FROM players WHERE id=?", (int(query),)).fetchone()
-    else:
-        p = conn.execute("SELECT * FROM players WHERE nick=?", (query,)).fetchone()
-    conn.close()
-    return p
+def get_level(elo: int) -> int:
+    return max(1, elo // 200)
 
-def is_banned(uid):
-    conn = get_db()
-    b = conn.execute("SELECT till, reason FROM bans WHERE pid=?", (uid,)).fetchone()
-    conn.close()
-    if b and b['till']:
+# ==================== ГЕНЕРАТОРЫ НА MATPLOTLIB ====================
+def save_figure_to_pil(fig) -> Image.Image:
+    """Конвертирует matplotlib figure в PIL Image."""
+    buf = BytesIO()
+    fig.savefig(buf, format='png', dpi=200, bbox_inches='tight', facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    return Image.open(buf).convert('RGB')
+
+# --- ПРОФИЛЬ ---
+def create_profile_image_mlp(player_data, acc, avatar_path=None):
+    fig = plt.figure(figsize=(12, 9), facecolor='#141419')
+    ax = fig.add_subplot(111)
+    ax.set_xlim(0, 1200)
+    ax.set_ylim(0, 900)
+    ax.axis('off')
+
+    PANEL_COLOR = '#1E1E28'
+    ACCENT_PINK = '#FF3296'
+    ACCENT_BLUE = '#00B4FF'
+    TEXT_LIGHT = '#E6E6EB'
+    TEXT_GRAY = '#A0A0B0'
+
+    def draw_rounded_rect(x, y, w, h, radius=16, color=PANEL_COLOR, alpha=1.0):
+        rect = patches.FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad={radius}",
+                                      facecolor=color, edgecolor='none', alpha=alpha, zorder=1)
+        ax.add_patch(rect)
+
+    # Header
+    draw_rounded_rect(40, 760, 500, 140, radius=16)
+    if avatar_path and os.path.exists(avatar_path):
         try:
-            if datetime.fromisoformat(b['till']) > datetime.now(): return True, b['till'], b['reason']
-        except: pass
-    return False, None, None
+            img = plt.imread(avatar_path)
+            ax.imshow(img, extent=[60, 170, 780, 890], zorder=2)
+        except:
+            ax.add_patch(patches.Rectangle((60, 780), 110, 110, facecolor='#502850', zorder=2))
+    else:
+        ax.add_patch(patches.Rectangle((60, 780), 110, 110, facecolor='#502850', zorder=2))
 
-def menu(uid):
-    r = get_db().execute("SELECT role FROM players WHERE id=?", (uid,)).fetchone()
-    role = r[0] if r else 'player'
-    kb = [
-        [InlineKeyboardButton(text="🎮 НАЙТИ МАТЧ", callback_data="find")],
-        [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"),
-         InlineKeyboardButton(text="🏆 Рейтинг", callback_data="top")],
-        [InlineKeyboardButton(text="ℹ️ Правила", callback_data="rules")]
+    # Никнейм и ID
+    nickname = acc['nickname']
+    ax.text(195, 835, nickname, fontsize=52, fontweight='bold', color=TEXT_LIGHT, zorder=3)
+    ax.text(195, 795, "#" + acc['game_id'], fontsize=28, color=TEXT_GRAY, zorder=3)
+    ax.text(195, 770, f"ID: {acc['game_id']}", fontsize=18, color=TEXT_GRAY, zorder=3)
+
+    # Статистика
+    draw_rounded_rect(40, 400, 720, 340, radius=16)
+
+    kd = player_data.get('kills', 0) / max(1, player_data.get('deaths', 1))
+    circle = patches.Circle((130, 570), 70, facecolor='#282830', edgecolor='none', zorder=2)
+    ax.add_patch(circle)
+    ax.add_patch(patches.Arc((130, 570), 140, 140, theta1=20, theta2=200, edgecolor=ACCENT_PINK, lw=14, zorder=3))
+    ax.add_patch(patches.Arc((130, 570), 140, 140, theta1=200, theta2=340, edgecolor=ACCENT_BLUE, lw=14, zorder=3))
+    ax.text(95, 575, f"{kd:.2f}", fontsize=58, fontweight='bold', color=TEXT_LIGHT, ha='center', zorder=4)
+    ax.text(130, 495, "Kill/Deaths", fontsize=18, color=TEXT_GRAY, ha='center', zorder=4)
+    ax.text(245, 610, f"K = {player_data.get('kills', 0)}", fontsize=24, color=ACCENT_BLUE, zorder=4)
+    ax.text(245, 575, f"D = {player_data.get('deaths', 0)}", fontsize=24, color=ACCENT_PINK, zorder=4)
+
+    draw_rounded_rect(290, 570, 280, 80, radius=12)
+    ax.text(310, 615, "Calibration", fontsize=22, color=TEXT_LIGHT, zorder=4)
+    ax.text(320, 575, f"{player_data.get('matches_played', 0)}/10", fontsize=42, fontweight='bold', color=ACCENT_PINK, zorder=4)
+    ax.add_patch(patches.Rectangle((310, 555), 240, 8, facecolor='#3A3A45', zorder=3))
+    ax.add_patch(patches.Rectangle((310, 555), 85, 8, facecolor=ACCENT_PINK, zorder=4))
+
+    stats = [
+        ("Rating", "1.2", "Strong", 70, 430),
+        ("AVG", "19", "Strong", 260, 430),
+        ("Impact", "1.34", "Strong", 450, 430),
+        ("KPR", "0.97", "Strong", 70, 355),
+        ("Assists", "11", "Low", 260, 355),
+        ("SVR", "0.38", "Strong", 450, 355),
     ]
-    if role in ['premium','admin','director']: 
-        kb.insert(1, [InlineKeyboardButton(text="🔰 СОЗДАТЬ ЛОББИ", callback_data="lobby")])
-    if role in ['admin','director']: 
-        kb.append([InlineKeyboardButton(text="⚙️ Админ", callback_data="admin")])
-    return InlineKeyboardMarkup(inline_keyboard=kb)
+    for label, value, status, x, y in stats:
+        draw_rounded_rect(x, y, 170, 68, radius=10)
+        ax.text(x+15, y+48, label, fontsize=14, color=TEXT_GRAY, zorder=4)
+        ax.text(x+15, y+25, value, fontsize=26, fontweight='bold', color=TEXT_LIGHT, zorder=4)
+        color_status = ACCENT_BLUE if status == "Strong" else ACCENT_PINK
+        ax.text(x+15, y+8, status, fontsize=13, color=color_status, zorder=4)
 
-def admin_kb():
+    # Правая панель
+    draw_rounded_rect(800, 760, 360, 140, radius=16)
+    ax.text(860, 855, "Playtime", fontsize=16, color=TEXT_GRAY)
+    ax.text(860, 825, "0h", fontsize=32, fontweight='bold', color=TEXT_LIGHT)
+    ax.text(860, 775, "Join Date", fontsize=16, color=TEXT_GRAY)
+    ax.text(860, 750, "01.07.2025", fontsize=20, color=TEXT_LIGHT)
+
+    draw_rounded_rect(800, 580, 360, 160, radius=16)
+    ax.text(830, 700, "League", fontsize=20, color=TEXT_LIGHT, fontweight='bold')
+    ax.text(830, 665, "Default", fontsize=36, color=TEXT_LIGHT, fontweight='bold')
+
+    draw_rounded_rect(40, 40, 720, 300, radius=16)
+    ax.add_patch(patches.Circle((130, 170), 65, facecolor='#282830', zorder=2))
+    ax.add_patch(patches.Arc((130, 170), 130, 130, theta1=-90, theta2=90, edgecolor=ACCENT_PINK, lw=16, zorder=3))
+    ax.text(130, 175, "50%", fontsize=52, fontweight='bold', color=TEXT_LIGHT, ha='center', zorder=4)
+    ax.text(130, 115, "Win Rate", fontsize=20, color=TEXT_GRAY, ha='center', zorder=4)
+    ax.text(130, 85, "W = 1   L = 1", fontsize=16, color=TEXT_LIGHT, ha='center', zorder=4)
+
+    draw_rounded_rect(800, 40, 360, 440, radius=16)
+    ax.text(830, 430, "Recent Matches", fontsize=22, color=TEXT_LIGHT, fontweight='bold')
+    ax.add_patch(patches.Rectangle((830, 370), 50, 50, facecolor='#B82020', zorder=3))
+    ax.text(845, 385, "L", fontsize=36, color='white', fontweight='bold', zorder=4)
+    ax.add_patch(patches.Rectangle((900, 370), 50, 50, facecolor='#20B050', zorder=3))
+    ax.text(915, 385, "W", fontsize=36, color='white', fontweight='bold', zorder=4)
+    for i in range(5):
+        for j in range(8):
+            ax.add_patch(patches.Rectangle((830 + j*38, 280 - i*38), 32, 32, facecolor='#2A2A35', edgecolor='none', zorder=2))
+
+    return save_figure_to_pil(fig)
+
+# --- ЛОББИ ---
+def create_lobby_image_mlp(lobby_data):
+    fig = plt.figure(figsize=(12.5, 8.5), facecolor='#0F0F14')
+    ax = fig.add_subplot(111)
+    ax.set_xlim(0, 1250)
+    ax.set_ylim(0, 850)
+    ax.axis('off')
+
+    ORANGE = '#FF6A00'
+    DARK_BG = '#1A1A22'
+    PANEL_BG = '#21212B'
+
+    def draw_rounded_rect(x, y, w, h, r=16, color=PANEL_BG):
+        rect = patches.FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad={r}",
+                                      facecolor=color, edgecolor='none', linewidth=0)
+        ax.add_patch(rect)
+
+    # Header
+    draw_rounded_rect(30, 760, 220, 70, 12, ORANGE)
+    ax.text(55, 795, f"LOBBY #{lobby_data['number']}", fontsize=22, fontweight='bold', color='white')
+    ax.text(380, 805, "РЕГИСТРАЦИЯ НА МАТЧ", fontsize=32, fontweight='bold', color='white', ha='center')
+    ax.text(380, 770, "404HP FACEIT", fontsize=22, color=ORANGE, ha='center', fontweight='bold')
+    draw_rounded_rect(1030, 760, 170, 70, 12, ORANGE)
+    ax.text(1110, 795, "5X5", fontsize=28, fontweight='bold', color='white', ha='center')
+
+    # Left panel (map)
+    draw_rounded_rect(40, 380, 520, 370, 16)
+    map_url = MAP_IMAGES.get(lobby_data.get('map', 'Rust'))
+    if map_url:
+        try:
+            resp = requests.get(map_url, timeout=10)
+            if resp.status_code == 200:
+                map_img = plt.imread(BytesIO(resp.content))
+                ax.imshow(map_img, extent=[55, 545, 400, 660], aspect='auto')
+        except:
+            ax.add_patch(patches.Rectangle((55, 400), 490, 260, facecolor='#2A2A35', edgecolor=ORANGE, linewidth=3))
+    else:
+        ax.add_patch(patches.Rectangle((55, 400), 490, 260, facecolor='#2A2A35', edgecolor=ORANGE, linewidth=3))
+
+    ax.text(70, 390, "MAPS GAMES:", fontsize=16, color=ORANGE, fontweight='bold')
+    ax.text(70, 355, lobby_data.get('map', 'Rust'), fontsize=42, color='white', fontweight='bold')
+    ax.text(70, 310, "MATCHMAKING 5x5", fontsize=18, color='white')
+    ax.text(70, 280, f"BY HOST: {lobby_data.get('host_name', '')}", fontsize=18, color=ORANGE, fontweight='bold')
+
+    # Right panel (players)
+    draw_rounded_rect(590, 380, 620, 370, 16)
+    y_pos = 700
+    for i, p in enumerate(lobby_data.get('players', [])[:7]):
+        draw_rounded_rect(610, y_pos-45, 580, 65, 12)
+        ax.add_patch(patches.Circle((645, y_pos-12), 22, facecolor='#333344'))
+        ax.text(645, y_pos-12, "👤", fontsize=28, ha='center', va='center')
+        ax.text(685, y_pos+5, p['name'], fontsize=20, color='white', fontweight='bold')
+        ax.text(685, y_pos-20, f"ID {p['id']}", fontsize=14, color='#AAAAAA')
+        ax.text(685, y_pos-38, p['role'], fontsize=13, color=p.get('color', '#33FF88'), fontweight='bold')
+        ax.add_patch(patches.Circle((940, y_pos-12), 22, facecolor='#00CC66'))
+        ax.text(940, y_pos-15, "1", fontsize=18, color='white', ha='center', fontweight='bold')
+        ax.add_patch(patches.Circle((1060, y_pos-12), 18, facecolor='#333344', edgecolor='#555566', linewidth=2))
+        ax.text(1060, y_pos-13, "+", fontsize=24, color='#8888AA', ha='center', va='center')
+        y_pos -= 85
+
+    # Progress
+    draw_rounded_rect(40, 80, 520, 150, 16)
+    progress = lobby_data.get('progress', 0)
+    ax.add_patch(patches.Circle((130, 155), 55, facecolor='#1A1A22', edgecolor=ORANGE, linewidth=8))
+    ax.text(130, 155, f"{progress}%", fontsize=36, color='white', ha='center', va='center', fontweight='bold')
+    ax.text(220, 175, "СОБРАНО ПРОЦЕНТОВ", fontsize=16, color='#AAAAAA')
+    ax.text(220, 145, "ИГРОКОВ НА МАТЧ", fontsize=20, color=ORANGE, fontweight='bold')
+    ax.text(780, 165, f"СОБРАНО: {len(lobby_data.get('players', []))} / 10", fontsize=18, color='white', fontweight='bold')
+    ax.text(780, 110, "T.ME/HP404BOT", fontsize=16, color='#8888AA')
+    ax.text(1050, 70, "404", fontsize=52, color=ORANGE, fontweight='bold')
+    ax.text(1120, 65, "HP", fontsize=28, color=ORANGE, fontweight='bold')
+
+    return save_figure_to_pil(fig)
+
+# --- ЖЕРЕБЬЁВКА ---
+def create_draft_image_mlp(lobby_data):
+    fig = plt.figure(figsize=(16, 9.5), facecolor='#0F0A14')
+    ax = fig.add_subplot(111)
+    ax.set_xlim(0, 1600)
+    ax.set_ylim(0, 950)
+    ax.axis('off')
+
+    CT_COLOR = '#4A90E2'
+    T_COLOR = '#E74C3C'
+    PANEL_DARK = '#1C1C2B'
+    TEXT_LIGHT = '#E0E0E8'
+    TEXT_GRAY = '#A0A0B8'
+
+    def draw_panel(x, y, w, h, color=PANEL_DARK, radius=18):
+        patch = patches.FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad={radius}",
+                                       facecolor=color, edgecolor='none')
+        ax.add_patch(patch)
+
+    teams = lobby_data.get('teams', {})
+    ct_players = lobby_data.get('ct_players', [])
+    t_players = lobby_data.get('t_players', [])
+
+    # CT
+    draw_panel(40, 580, 480, 340, CT_COLOR)
+    ax.text(80, 860, "Counter-Terrorists", fontsize=18, color='white', fontweight='bold')
+    ax.text(80, 820, "Team", fontsize=14, color=TEXT_GRAY)
+    ax.text(210, 820, ct_players[0]['name'] if ct_players else "CT", fontsize=18, color='white', fontweight='bold')
+    ax.text(380, 820, "50%", fontsize=18, color='white')
+    ax.text(480, 820, str(lobby_data.get('ct_elo', 0)), fontsize=18, color='white')
+
+    y = 720
+    for p in ct_players[:5]:
+        draw_panel(50, y-70, 450, 65)
+        if p.get('rank'):
+            ax.text(75, y-25, str(p['rank']), fontsize=22, color='white', fontweight='bold')
+        ax.text(130, y-25, p['name'], fontsize=17, color='white', fontweight='bold')
+        ax.text(320, y-40, str(p.get('matches', 0)), fontsize=14, color=TEXT_GRAY)
+        ax.text(390, y-40, f"{p.get('kd', 0):.2f}", fontsize=14, color=TEXT_GRAY)
+        ax.text(460, y-40, str(p.get('avg', 0)), fontsize=14, color=TEXT_GRAY)
+        y -= 85
+
+    # T
+    draw_panel(1120, 580, 480, 340, T_COLOR)
+    ax.text(1150, 860, "Terrorists", fontsize=18, color='white', fontweight='bold')
+    ax.text(1150, 820, "Team", fontsize=14, color=TEXT_GRAY)
+    ax.text(1280, 820, t_players[0]['name'] if t_players else "T", fontsize=18, color='white', fontweight='bold')
+    ax.text(1480, 820, "50%", fontsize=18, color='white')
+    ax.text(1550, 820, str(lobby_data.get('t_elo', 0)), fontsize=18, color='white')
+
+    y = 720
+    for p in t_players[:5]:
+        draw_panel(1130, y-70, 450, 65)
+        if p.get('rank'):
+            ax.text(1160, y-25, str(p['rank']), fontsize=22, color='white', fontweight='bold')
+        ax.text(1220, y-25, p['name'], fontsize=17, color='white', fontweight='bold')
+        ax.text(1410, y-40, str(p.get('matches', 0)), fontsize=14, color=TEXT_GRAY)
+        ax.text(1480, y-40, f"{p.get('kd', 0):.2f}", fontsize=14, color=TEXT_GRAY)
+        ax.text(1550, y-40, str(p.get('avg', 0)), fontsize=14, color=TEXT_GRAY)
+        y -= 85
+
+    # Center
+    draw_panel(540, 580, 560, 340, PANEL_DARK)
+    ax.text(580, 860, "🇷🇺 Сервер", fontsize=14, color=TEXT_GRAY)
+    ax.text(580, 835, "Moscow", fontsize=16, color='white')
+    ax.text(760, 860, "Карта", fontsize=14, color=TEXT_GRAY)
+    ax.text(760, 835, lobby_data.get('map', 'Rust'), fontsize=16, color='white')
+    ax.text(950, 860, "Время захода", fontsize=14, color=TEXT_GRAY)
+    ax.text(950, 835, "5 мин.", fontsize=16, color='white')
+
+    draw_panel(570, 650, 500, 90)
+    ax.text(600, 710, "Host", fontsize=14, color=TEXT_GRAY)
+    ax.text(600, 680, lobby_data.get('host_name', ''), fontsize=20, color='white', fontweight='bold')
+    ax.text(850, 690, f"ID {lobby_data.get('host_id', '')}", fontsize=16, color=TEXT_GRAY)
+
+    draw_panel(570, 500, 500, 70)
+    ax.text(620, 545, "ELO", fontsize=22, color='white', fontweight='bold')
+    ax.add_patch(patches.Rectangle((720, 515), 320, 18, facecolor='#2A2A3A'))
+    ct_elo = lobby_data.get('ct_elo', 1)
+    t_elo = lobby_data.get('t_elo', 1)
+    total_elo = ct_elo + t_elo
+    ct_width = int(320 * ct_elo / total_elo)
+    t_width = 320 - ct_width
+    ax.add_patch(patches.Rectangle((720, 515), ct_width, 18, facecolor=CT_COLOR))
+    ax.add_patch(patches.Rectangle((720+ct_width, 515), t_width, 18, facecolor='#E67E22'))
+    ax.text(720, 490, str(ct_elo), fontsize=14, color=CT_COLOR)
+    ax.text(1020, 490, str(t_elo), fontsize=14, color='#E67E22')
+
+    draw_panel(570, 150, 500, 320)
+    ax.text(820, 420, lobby_data.get('map', 'Rust').upper(), fontsize=18, color=TEXT_GRAY, ha='center')
+    map_url = MAP_IMAGES.get(lobby_data.get('map', 'Rust'))
+    if map_url:
+        try:
+            resp = requests.get(map_url, timeout=10)
+            if resp.status_code == 200:
+                map_img = plt.imread(BytesIO(resp.content))
+                ax.imshow(map_img, extent=[620, 1020, 200, 430], aspect='auto')
+        except:
+            ax.add_patch(patches.Rectangle((620, 200), 400, 230, facecolor='#1F2A3A', alpha=0.7))
+    else:
+        ax.add_patch(patches.Rectangle((620, 200), 400, 230, facecolor='#1F2A3A', alpha=0.7))
+
+    ax.text(780, 60, "CYBER FACEIT", fontsize=14, color='#8888AA', ha='center')
+
+    return save_figure_to_pil(fig)
+
+# ================== АСИНХРОННЫЕ ОБЁРТКИ ==================
+async def generate_lobby_image(lobby: dict, bot: Bot) -> Image.Image:
+    players = []
+    for uid in lobby.get('registered_players', []):
+        acc = await db_get_account(uid)
+        player = await db_get_player(uid)
+        if acc:
+            players.append({
+                "name": acc['nickname'],
+                "id": acc['game_id'],
+                "role": "ИГРОК",
+                "color": "#33FF88" if player and player.get('premium') else "#FFAA00"
+            })
+    host_acc = await db_get_account(lobby.get('host_id'))
+    host_name = host_acc['nickname'] if host_acc else str(lobby.get('host_id'))
+    progress = int((len(players) / 10) * 100) if lobby.get('format') == '5x5' else 50
+
+    lobby_data = {
+        "number": lobby['number'],
+        "map": lobby.get('map', 'Rust'),
+        "players": players,
+        "progress": progress,
+        "host_name": host_name
+    }
+    return create_lobby_image_mlp(lobby_data)
+
+async def generate_draft_image(lobby: dict, bot: Bot) -> Image.Image:
+    teams = lobby.get('teams', {})
+    ct_players = []
+    t_players = []
+    ct_elo = 0
+    t_elo = 0
+    for uid, side in teams.items():
+        acc = await db_get_account(uid)
+        player = await db_get_player(uid)
+        if not acc:
+            continue
+        pinfo = {
+            "name": acc['nickname'],
+            "matches": player.get('matches_played', 0) if player else 0,
+            "kd": player['kills'] / max(1, player['deaths']) if player else 0,
+            "avg": player['kills'] // max(1, player['matches_played']) if player else 0,
+            "rank": None,
+        }
+        if side == "CT":
+            ct_players.append(pinfo)
+            ct_elo += player.get('elo', 0) if player else 0
+        else:
+            t_players.append(pinfo)
+            t_elo += player.get('elo', 0) if player else 0
+
+    host_acc = await db_get_account(lobby.get('host_id'))
+    host_name = host_acc['nickname'] if host_acc else "Host"
+    host_id = host_acc['game_id'] if host_acc else ""
+
+    draft_data = {
+        "ct_players": ct_players,
+        "t_players": t_players,
+        "ct_elo": ct_elo,
+        "t_elo": t_elo,
+        "map": lobby.get('map', 'Rust'),
+        "host_name": host_name,
+        "host_id": host_id,
+        "teams": teams
+    }
+    return create_draft_image_mlp(draft_data)
+
+async def generate_profile_image(player: dict, acc: dict, bot: Bot) -> Image.Image:
+    avatar_path = None
+    if player.get('avatar_file_id'):
+        try:
+            file = await bot.get_file(player['avatar_file_id'])
+            resp = requests.get(file.file_path, timeout=10)
+            if resp.status_code == 200:
+                temp_av = f"temp_av_{player['user_id']}.png"
+                with open(temp_av, "wb") as f:
+                    f.write(resp.content)
+                avatar_path = temp_av
+        except:
+            pass
+    if not avatar_path and player.get('avatar_path') and os.path.exists(player['avatar_path']):
+        avatar_path = player['avatar_path']
+    if not avatar_path:
+        try:
+            photos = await bot.get_user_profile_photos(player['user_id'], limit=1)
+            if photos.total_count > 0:
+                file = await bot.get_file(photos.photos[0][-1].file_id)
+                resp = requests.get(file.file_path, timeout=10)
+                if resp.status_code == 200:
+                    temp_av = f"temp_av_tg_{player['user_id']}.png"
+                    with open(temp_av, "wb") as f:
+                        f.write(resp.content)
+                    avatar_path = temp_av
+        except:
+            pass
+
+    pil_img = create_profile_image_mlp(player, acc, avatar_path)
+    if avatar_path and avatar_path.startswith("temp_av"):
+        try:
+            os.remove(avatar_path)
+        except:
+            pass
+    return pil_img
+
+def save_image_temp(img: Image.Image) -> str:
+    fd, path = tempfile.mkstemp(suffix='.png')
+    os.close(fd)
+    img.save(path, format='PNG', optimize=True)
+    return path
+
+# ==================== СОСТОЯНИЯ ====================
+class RegStates(StatesGroup):
+    waiting_nickname = State()
+    waiting_game_id = State()
+    confirm = State()
+
+class LobbyStates(StatesGroup):
+    choosing_format = State()
+    choosing_map = State()
+    creating_lobby = State()
+
+class TicketPlayerStates(StatesGroup):
+    nick = State()
+    description = State()
+    from_nick = State()
+    photo = State()
+
+class TicketHostStates(StatesGroup):
+    host_nick = State()
+    lobby_number = State()
+    description = State()
+    photo = State()
+    from_nick = State()
+
+class TicketAdminStates(StatesGroup):
+    admin_nick = State()
+    description = State()
+    from_nick = State()
+    photo = State()
+
+class ResultStates(StatesGroup):
+    waiting_screenshot = State()
+    entering_results = State()
+
+class AdminNickInput(StatesGroup):
+    waiting_nickname = State()
+
+class AdminReasonInput(StatesGroup):
+    waiting_reason = State()
+
+class AdminDurationInput(StatesGroup):
+    waiting_duration = State()
+
+class AdminTicketReview(StatesGroup):
+    waiting_ticket_id = State()
+
+class AdminTestShuffle(StatesGroup):
+    waiting_lobby_id = State()
+
+class AvatarUpload(StatesGroup):
+    waiting_photo = State()
+
+# ==================== КЛАВИАТУРЫ ====================
+def main_keyboard():
+    builder = ReplyKeyboardBuilder()
+    buttons = ["👤 Профиль", "🔍 Найти матч", "➕ Создать матч", "🎟 Тикет поддержки",
+               "🛒 Магазин", "🏆 Топ игроков FACEIT", "📰 Новости", "💬 Чат проекта",
+               "📜 Регламент проекта", "🛠 Админ-панель", "🖼 Установить аватар"]
+    for b in buttons:
+        builder.button(text=b)
+    builder.adjust(2)
+    return builder.as_markup(resize_keyboard=True)
+
+def back_to_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="👥 Пользователи", callback_data="a_users")],
-        [InlineKeyboardButton(text="🔄 Заменить игрока", callback_data="a_replace")],
-        [InlineKeyboardButton(text="🔨 Забанить", callback_data="a_ban")],
-        [InlineKeyboardButton(text="✅ Разбанить", callback_data="a_unban")],
-        [InlineKeyboardButton(text="👑 Назначить админа", callback_data="a_assign")],
-        [InlineKeyboardButton(text="🥾 Снять админа", callback_data="a_revoke")],
-        [InlineKeyboardButton(text="⭐ Premium", callback_data="a_prem")],
-        [InlineKeyboardButton(text="🔙 Меню", callback_data="back")]
+        [InlineKeyboardButton(text="🔙 В главное меню", callback_data="main_menu")]
     ])
 
-async def is_admin(uid):
-    r = get_db().execute("SELECT role FROM players WHERE id=?", (uid,)).fetchone()
-    return r and r[0] in ['admin','director']
+def admin_panel_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="1. Выдать премиум", callback_data="admin_give_premium")],
+        [InlineKeyboardButton(text="2. Забрать премиум", callback_data="admin_remove_premium")],
+        [InlineKeyboardButton(text="3. Выдать верификацию", callback_data="admin_give_verify")],
+        [InlineKeyboardButton(text="4. Забрать верификацию", callback_data="admin_remove_verify")],
+        [InlineKeyboardButton(text="5. Забанить", callback_data="admin_ban")],
+        [InlineKeyboardButton(text="6. Разбанить", callback_data="admin_unban")],
+        [InlineKeyboardButton(text="7. Тестовая жеребьёвка", callback_data="admin_test_shuffle")],
+        [InlineKeyboardButton(text="8. Рассмотреть тикет", callback_data="admin_review_ticket")],
+        [InlineKeyboardButton(text="9. Выдать админку", callback_data="admin_add_admin")],
+        [InlineKeyboardButton(text="10. Забрать админку", callback_data="admin_remove_admin")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+    ])
 
-async def is_director(uid):
-    r = get_db().execute("SELECT role FROM players WHERE id=?", (uid,)).fetchone()
-    return r and r[0] == 'director'
+# ==================== ОБРАБОТЧИКИ ====================
+dp = Dispatcher(storage=MemoryStorage())
 
-# ---------- FSM ----------
-class Reg(StatesGroup): nick = State(); pw = State(); pw2 = State()
-class Lobby(StatesGroup): map = State(); confirm = State()
-class Result(StatesGroup): score = State()
-class AdminFSM(StatesGroup): assign = State(); revoke = State(); prem = State(); ban_user = State(); ban_reason = State(); ban_dur = State(); unban_user = State()
-class Replace(StatesGroup): lobby = State(); old = State(); new = State(); confirm = State()
+WELCOME_TEXT = (
+    "✊ Добро пожаловать, на наш платформер FACEIT по игре standoff 2, внутри telegram\n\n"
+    "⭐️ Становись лучшим игроком на нашем проекте"
+)
 
-# ---------- КАРТЫ ----------
-MAPS = {
-    "sandstone":"🏝 Sandstone","dune":"🏜 Dune",
-    "province":"🏘 Province","rust":"🏗 Rust",
-    "breeze":"🌴 Breeze","hanami":"🌸 Hanami",
-    "prison":"🔒 Prison"
-}
-
-# ---------- /start ----------
 @dp.message(Command("start"))
-async def start(msg: types.Message, state: FSMContext):
-    if not await check_sub(msg.from_user.id):
-        await msg.answer_photo(MAIN_MENU_IMAGE, caption=f"🔒 Подпишитесь на {CHANNEL_ID}")
+async def cmd_start(message: Message, state: FSMContext, bot: Bot):
+    user_id = message.from_user.id
+    username = message.from_user.username
+    if username and username.lower() == LEADER_USERNAME.lower():
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("INSERT OR REPLACE INTO admins VALUES (?, 'leader')", (user_id,))
+            await db.commit()
+    if await is_banned(user_id):
+        await message.answer("Вы забанены.")
         return
-    conn = get_db()
-    p = conn.execute("SELECT * FROM players WHERE id=?", (msg.from_user.id,)).fetchone()
-    if not p:
-        await msg.answer_photo(REGISTRATION_IMAGE, caption="🎮 Введите игровой никнейм:")
-        await state.set_state(Reg.nick)
-    else:
-        # Автоматически восстанавливаем роль руководителя для @nelinner
-        if (msg.from_user.username or "").lower() == HEAD_ADMIN_USERNAME:
-            if p['role'] != 'director':
-                conn.execute("UPDATE players SET role='director' WHERE id=?", (msg.from_user.id,))
-                conn.commit()
-                p = conn.execute("SELECT * FROM players WHERE id=?", (msg.from_user.id,)).fetchone()
-        
-        role_display = ROLE_NAMES.get(p['role'], 'Игрок')
-        await msg.answer_photo(MAIN_MENU_IMAGE,
-            caption=f"👋 {p['nick']}\n🎭 Роль: {role_display}\n🏅 {p['rank']} | ELO: {p['elo']}\nМатчей: {p['matches']}\n\nВыберите действие:",
-            reply_markup=menu(msg.from_user.id))
-    conn.close()
-
-# ---------- РЕГИСТРАЦИЯ ----------
-@dp.message(Reg.nick)
-async def reg_nick(msg: types.Message, state: FSMContext):
-    nick = msg.text.strip()
-    if len(nick) < 3:
-        await msg.answer_photo(REGISTRATION_IMAGE, caption="❌ Минимум 3 символа")
-        return
-    conn = get_db()
-    if conn.execute("SELECT 1 FROM players WHERE nick=?", (nick,)).fetchone():
-        await msg.answer_photo(REGISTRATION_IMAGE, caption="❌ Ник занят")
-        conn.close()
-        return
-    conn.close()
-    await state.update_data(n=nick)
-    await msg.answer_photo(REGISTRATION_IMAGE, caption="🔐 Придумайте пароль (мин. 6):")
-    await state.set_state(Reg.pw)
-
-@dp.message(Reg.pw)
-async def reg_pw(msg: types.Message, state: FSMContext):
-    pw = msg.text.strip()
-    if len(pw) < 6:
-        await msg.answer_photo(REGISTRATION_IMAGE, caption="❌ Минимум 6 символов")
-        return
-    await state.update_data(p=pw)
-    await msg.answer_photo(REGISTRATION_IMAGE, caption="🔐 Повторите пароль:")
-    await state.set_state(Reg.pw2)
-
-@dp.message(Reg.pw2)
-async def reg_pw2(msg: types.Message, state: FSMContext):
-    if msg.text.strip() != (await state.get_data())['p']:
-        await msg.answer_photo(REGISTRATION_IMAGE, caption="❌ Не совпадают")
-        await state.set_state(Reg.pw)
-        return
-    data = await state.get_data()
-    h, s = hash_pw(data['p'])
-    role = 'director' if (msg.from_user.username or "").lower() == HEAD_ADMIN_USERNAME else 'player'
-    conn = get_db()
-    conn.execute(
-        "INSERT INTO players (id,nick,pw,salt,role,reg) VALUES (?,?,?,?,?,datetime('now'))",
-        (msg.from_user.id, data['n'], h, s, role)
-    )
-    conn.commit()
-    conn.close()
-    await msg.answer_photo(REGISTRATION_IMAGE, caption=f"✅ Добро пожаловать, {data['n']}!\nРоль: {ROLE_NAMES[role]}\nELO: 0")
-    await state.clear()
-
-# ---------- ПОИСК МАТЧА ----------
-@dp.callback_query(lambda c: c.data == "find")
-async def find_match(cb: types.CallbackQuery):
-    uid = cb.from_user.id
-    conn = get_db()
-    p = conn.execute("SELECT * FROM players WHERE id=?", (uid,)).fetchone()
-    if not p:
-        await cb.answer("❌ Сначала зарегистрируйтесь /start", show_alert=True)
-        conn.close()
-        return
-    banned, until, reason = is_banned(uid)
-    if banned:
-        await cb.answer(f"⛔ Вы заблокированы до {until}", show_alert=True)
-        conn.close()
-        return
-    rooms = conn.execute("SELECT id, map, now, code FROM rooms WHERE status='open' AND now < max ORDER BY id DESC LIMIT 10").fetchall()
-    conn.close()
-    await cb.message.delete()
-    if not rooms:
-        await bot.send_message(cb.from_user.id, "😔 Нет открытых лобби. Создайте своё или подождите.")
-        return
-    kb = []
-    for r in rooms:
-        map_name = MAPS.get(r['map'], '?')
-        kb.append([InlineKeyboardButton(
-            text=f"Лобби #{r['id']} | {map_name} ({r['now']}/10)",
-            callback_data=f"join_{r['id']}"
-        )])
-    kb.append([InlineKeyboardButton(text="🔄 Обновить", callback_data="find")])
-    kb.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back")])
-    await bot.send_message(cb.from_user.id, "🎮 Доступные лобби:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
-
-# ---------- СОЗДАНИЕ ЛОББИ ----------
-@dp.callback_query(lambda c: c.data == "lobby")
-async def create_lobby(cb: types.CallbackQuery, state: FSMContext):
-    kb = [[InlineKeyboardButton(text=v, callback_data=f"map_{k}")] for k,v in MAPS.items()]
-    kb.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back")])
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, LOBBY_CREATE_IMAGE, caption="🗺 Выберите карту:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
-    await state.set_state(Lobby.map)
-
-@dp.callback_query(lambda c: c.data.startswith("map_"), Lobby.map)
-async def lobby_map(cb: types.CallbackQuery, state: FSMContext):
-    map_id = cb.data.split("_")[1]
-    c = gen_code()
-    await state.update_data(m=map_id, c=c)
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, LOBBY_CREATE_IMAGE,
-        caption=f"🔰 Создание лобби\n🗺 {MAPS[map_id]}\n🔑 Код: {c}\n\nПодтвердите:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Создать", callback_data="pub"), InlineKeyboardButton(text="🔙 Отмена", callback_data="back")]
-        ]))
-    await state.set_state(Lobby.confirm)
-
-@dp.callback_query(lambda c: c.data == "pub", Lobby.confirm)
-async def publish_lobby(cb: types.CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    map_id, code = data['m'], data['c']
-    uid = cb.from_user.id
-    conn = get_db()
-    p = conn.execute("SELECT * FROM players WHERE id=?", (uid,)).fetchone()
-    cur = conn.execute("INSERT INTO rooms (creator, code, map) VALUES (?,?,?)", (uid, code, map_id))
-    conn.commit()
-    rid = cur.lastrowid
-    conn.execute("INSERT INTO room_players VALUES (?,?,?,?,1)", (rid, uid, p['nick'], p['role']))
-    conn.commit()
-    conn.close()
-    txt = (
-        f"🔰 ЛОББИ #{rid}\n━━━━━━━━━━━━━━\n👤 {p['nick']}\n🏅 {p['rank']} | ELO: {p['elo']}\n🗺 {MAPS[map_id]}\n🔑 <code>{code}</code>\n\n"
-        f"👥 Игроки (1/10)\n• {p['nick']}\n\n⚡ Нажмите кнопку 👇"
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔰 ПРИСОЕДИНИТЬСЯ", callback_data=f"join_{rid}")]])
-    try:
-        msg = await bot.send_message(CHANNEL_ID, txt, parse_mode="HTML", reply_markup=kb)
-        conn = get_db()
-        conn.execute("UPDATE rooms SET msg_id=? WHERE id=?", (msg.message_id, rid))
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"Ошибка отправки в канал: {e}")
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, LOBBY_CREATE_IMAGE, caption=f"✅ Лобби создано!\n🔑 {code}\n👥 1/10")
-    await state.clear()
-
-# ---------- ПРИСОЕДИНЕНИЕ К ЛОББИ ----------
-@dp.callback_query(lambda c: c.data.startswith("join_"))
-async def join_lobby(cb: types.CallbackQuery):
-    rid = int(cb.data.split("_")[1])
-    uid = cb.from_user.id
-    conn = get_db()
-    p = conn.execute("SELECT * FROM players WHERE id=?", (uid,)).fetchone()
-    if not p:
-        await cb.answer("❌ Зарегистрируйтесь", show_alert=True)
-        conn.close()
-        return
-    r = conn.execute("SELECT * FROM rooms WHERE id=?", (rid,)).fetchone()
-    if not r or r['status'] != 'open':
-        await cb.answer("❌ Лобби не найдено", show_alert=True)
-        conn.close()
-        return
-    if r['now'] >= r['max']:
-        await cb.answer("❌ Заполнено", show_alert=True)
-        conn.close()
-        return
-    if conn.execute("SELECT 1 FROM room_players WHERE room=? AND pid=?", (rid, uid)).fetchone():
-        await cb.answer("❌ Вы уже в лобби", show_alert=True)
-        conn.close()
-        return
-    n = r['now'] + 1
-    conn.execute("INSERT INTO room_players VALUES (?,?,?,?,?)", (rid, uid, p['nick'], p['role'], n))
-    conn.execute("UPDATE rooms SET now=? WHERE id=?", (n, rid))
-    conn.commit()
-    conn.close()
-    await cb.answer(f"✅ Вы присоединились ({n}/10)", show_alert=True)
-    if n >= 10:
-        try: await bot.send_message(r['creator'], f"🎯 Лобби #{rid} заполнено! /draw {rid}")
-        except: pass
-
-# ---------- ЖЕРЕБЬЁВКА ----------
-@dp.message(Command("draw"))
-async def draw(msg: types.Message):
-    try:
-        parts = msg.text.split()
-        if len(parts) != 2:
-            await msg.answer("/draw номер_лобби")
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT nickname FROM users WHERE user_id=?", (user_id,))
+        if await cursor.fetchone():
+            await message.answer(WELCOME_TEXT + "\n\nДобро пожаловать обратно!", reply_markup=main_keyboard())
             return
-        rid = int(parts[1])
-        conn = get_db()
-        r = conn.execute("SELECT * FROM rooms WHERE id=?", (rid,)).fetchone()
-        if not r:
-            await msg.answer("❌ Лобби не найдено"); conn.close(); return
-        if r['now'] < 10:
-            await msg.answer("❌ Недостаточно игроков"); conn.close(); return
-        pls = conn.execute("SELECT * FROM room_players WHERE room=? ORDER BY pos", (rid,)).fetchall()
-        pls = [dict(p) for p in pls]
-        random.shuffle(pls)
-        ct, t = pls[:5], pls[5:10]
-        cur = conn.execute("INSERT INTO teams (room, side) VALUES (?,'CT')", (rid,))
-        conn.commit()
-        ct_id = cur.lastrowid
-        for i,p in enumerate(ct):
-            elo = conn.execute("SELECT elo FROM players WHERE id=?", (p['pid'],)).fetchone()[0]
-            conn.execute("INSERT INTO team_players VALUES (?,?,?,?,?)", (ct_id, p['pid'], p['nick'], elo, i+1))
-        cur = conn.execute("INSERT INTO teams (room, side) VALUES (?,'T')", (rid,))
-        conn.commit()
-        t_id = cur.lastrowid
-        for i,p in enumerate(t):
-            elo = conn.execute("SELECT elo FROM players WHERE id=?", (p['pid'],)).fetchone()[0]
-            conn.execute("INSERT INTO team_players VALUES (?,?,?,?,?)", (t_id, p['pid'], p['nick'], elo, i+1))
-        conn.execute("UPDATE rooms SET status='closed' WHERE id=?", (rid,))
-        conn.commit()
-        conn.close()
-        txt = f"🎲 ЖЕРЕБЬЁВКА\nЛобби #{rid}\n━━━━━━━━━━━━━━\n\n🔵 CT:\n"
-        for i,p in enumerate(ct): txt += f"{i+1}. {p['nick']}\n"
-        txt += "\n🔴 T:\n"
-        for i,p in enumerate(t): txt += f"{i+1}. {p['nick']}\n"
-        txt += "\n🎯 Удачной игры!\nПосле матча: /result"
-        await bot.send_message(CHANNEL_ID, txt)
-        await msg.answer("✅ Жеребьёвка завершена!")
-    except Exception as e:
-        print(f"Ошибка в draw: {e}")
-        await msg.answer("❌ Ошибка при жеребьёвке")
-
-# ---------- РЕЗУЛЬТАТ ----------
-@dp.message(Command("result"))
-async def result(msg: types.Message, state: FSMContext):
-    if not await is_admin(msg.from_user.id):
-        await msg.answer("❌ Только админ"); return
-    await msg.answer("📊 Введите счёт: CT T номер_лобби\nПример: 16 14 5")
-    await state.set_state(Result.score)
-
-@dp.message(Result.score)
-async def result_score(msg: types.Message, state: FSMContext):
-    try:
-        ct, t, rid = map(int, msg.text.split())
-        conn = get_db()
-        teams = conn.execute("SELECT * FROM teams WHERE room=?", (rid,)).fetchall()
-        if len(teams) != 2:
-            await msg.answer("❌ Команды не найдены"); conn.close(); await state.clear(); return
-        ct_team = teams[0] if teams[0]['side']=='CT' else teams[1]
-        t_team = teams[1] if teams[0]['side']=='CT' else teams[0]
-        ct_pl = conn.execute("SELECT * FROM team_players WHERE team=? ORDER BY pos", (ct_team['id'],)).fetchall()
-        t_pl = conn.execute("SELECT * FROM team_players WHERE team=? ORDER BY pos", (t_team['id'],)).fetchall()
-        ct_won = ct > t
-        for p in ct_pl:
-            u = conn.execute("SELECT * FROM players WHERE id=?", (p['pid'],)).fetchone()
-            if u:
-                ch = random.randint(15,35) if ct_won else random.randint(10,30)
-                ne = max(0, u['elo']+ch if ct_won else u['elo']-ch)
-                m, w, l = u['matches']+1, u['wins']+(1 if ct_won else 0), u['losses']+(0 if ct_won else 1)
-                conn.execute("UPDATE players SET elo=?, rank=?, matches=?, wins=?, losses=?, wr=? WHERE id=?", 
-                           (ne, get_rank(ne), m, w, l, round(w/m*100,1), p['pid']))
-        for p in t_pl:
-            u = conn.execute("SELECT * FROM players WHERE id=?", (p['pid'],)).fetchone()
-            if u:
-                ch = random.randint(15,35) if not ct_won else random.randint(10,30)
-                ne = max(0, u['elo']+ch if not ct_won else u['elo']-ch)
-                m, w, l = u['matches']+1, u['wins']+(1 if not ct_won else 0), u['losses']+(0 if not ct_won else 1)
-                conn.execute("UPDATE players SET elo=?, rank=?, matches=?, wins=?, losses=?, wr=? WHERE id=?", 
-                           (ne, get_rank(ne), m, w, l, round(w/m*100,1), p['pid']))
-        conn.execute("UPDATE rooms SET finished=1 WHERE id=?", (rid,))
-        conn.commit()
-        conn.close()
-        txt = f"📊 РЕЗУЛЬТАТ МАТЧА\nЛобби #{rid}\n🔵 CT: {ct}\n"
-        for p in ct_pl: txt += f"• {p['nick']}\n"
-        txt += f"\n🔴 T: {t}\n"
-        for p in t_pl: txt += f"• {p['nick']}\n"
-        txt += f"\n🏆 Победитель: {'CT' if ct_won else 'T'}"
-        await bot.send_message(CHANNEL_ID, txt)
-        await msg.answer("✅ Результаты сохранены!")
-        await state.clear()
-    except:
-        await msg.answer("❌ Формат: CT T номер_лобби")
-
-# ---------- ПРОФИЛЬ ----------
-@dp.callback_query(lambda c: c.data == "profile")
-async def profile(cb: types.CallbackQuery):
-    conn = get_db()
-    p = conn.execute("SELECT * FROM players WHERE id=?", (cb.from_user.id,)).fetchone()
-    conn.close()
-    if not p:
-        await cb.answer("❌ Не найден", show_alert=True); return
-    txt = (f"👤 ПРОФИЛЬ\n━━━━━━━━━━━━━━\n"
-           f"🎮 {p['nick']}\n"
-           f"🎭 Роль: {ROLE_NAMES.get(p['role'], 'Игрок')}\n"
-           f"🏅 {p['rank']}\n"
-           f"📊 ELO: {p['elo']}\n\n"
-           f"📈 Статистика:\n"
-           f"🎯 Матчей: {p['matches']}\n"
-           f"✅ Побед: {p['wins']}\n"
-           f"❌ Поражений: {p['losses']}\n"
-           f"📊 Winrate: {p['wr']}%")
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption=txt, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Меню", callback_data="back")]
-    ]))
-
-# ---------- РЕЙТИНГ ----------
-@dp.callback_query(lambda c: c.data == "top")
-async def top(cb: types.CallbackQuery):
-    conn = get_db()
-    pls = conn.execute("SELECT * FROM players WHERE banned=0 ORDER BY elo DESC LIMIT 15").fetchall()
-    conn.close()
-    txt = "🏆 ТОП-15\n━━━━━━━━━━━━━━\n\n"
-    medals = ["🥇","🥈","🥉"] + ["👤"]*12
-    for i,p in enumerate(pls):
-        txt += f"{medals[i]} #{i+1} {p['nick']}\n   🏅 {p['rank']} | ELO: {p['elo']} | W/L: {p['wins']}/{p['losses']}\n\n"
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, LEADERBOARD_IMAGE, caption=txt, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Обновить", callback_data="top")],
-        [InlineKeyboardButton(text="🔙 Меню", callback_data="back")]
-    ]))
-
-# ---------- ПРАВИЛА ----------
-@dp.callback_query(lambda c: c.data == "rules")
-async def rules(cb: types.CallbackQuery):
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption="📜 Правила:\n1. Честная игра\n2. Уважение\n3. Обязательно играть\n4. Бан за нарушения", 
-                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Ознакомлен", callback_data="back")]]))
-
-# ---------- АДМИН-ПАНЕЛЬ ----------
-@dp.callback_query(lambda c: c.data == "admin")
-async def admin_panel(cb: types.CallbackQuery):
-    if not await is_admin(cb.from_user.id):
-        await cb.answer("❌ Нет доступа", show_alert=True); return
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption="⚙️ Админ-панель", reply_markup=admin_kb())
-
-@dp.callback_query(lambda c: c.data == "a_users")
-async def a_users(cb: types.CallbackQuery):
-    if not await is_admin(cb.from_user.id): return
-    conn = get_db()
-    pls = conn.execute("SELECT * FROM players LIMIT 20").fetchall()
-    conn.close()
-    txt = "👥 Пользователи:\n" + "\n".join(f"{p['nick']} | {ROLE_NAMES.get(p['role'], '?')} | ELO: {p['elo']}" for p in pls)
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption=txt, reply_markup=admin_kb())
-
-# ---------- ЗАМЕНА ИГРОКА (ПОЛНОСТЬЮ РАБОЧАЯ) ----------
-@dp.callback_query(lambda c: c.data == "a_replace")
-async def replace_start(cb: types.CallbackQuery, state: FSMContext):
-    if not await is_admin(cb.from_user.id): return
-    conn = get_db()
-    rooms = conn.execute("""
-        SELECT r.id, r.map FROM rooms r
-        INNER JOIN teams t ON r.id = t.room
-        WHERE r.status = 'closed' AND r.finished = 0
-        GROUP BY r.id
-        ORDER BY r.id DESC
-        LIMIT 10
-    """).fetchall()
-    conn.close()
-    if not rooms:
-        await cb.message.answer("❌ Нет лобби с командами, ожидающих результата")
-        return
-    kb = []
-    for r in rooms:
-        map_name = MAPS.get(r['map'], '?')
-        kb.append([InlineKeyboardButton(text=f"Лобби #{r['id']} – {map_name}", callback_data=f"repl_{r['id']}")])
-    kb.append([InlineKeyboardButton(text="🔙 Отмена", callback_data="admin")])
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption="🔄 Выберите лобби для замены:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
-    await state.set_state(Replace.lobby)
-
-@dp.callback_query(lambda c: c.data.startswith("repl_"), Replace.lobby)
-async def repl_lobby(cb: types.CallbackQuery, state: FSMContext):
-    rid = int(cb.data.split("_")[1])
-    conn = get_db()
-    teams = conn.execute("SELECT id, side FROM teams WHERE room=?", (rid,)).fetchall()
-    if len(teams) != 2:
-        await cb.answer("❌ Команды не сформированы", show_alert=True)
-        conn.close()
-        return
-    await state.update_data(repl_rid=rid)
-    kb = []
-    for team in teams:
-        players = conn.execute("SELECT pid, nick FROM team_players WHERE team=? ORDER BY pos", (team['id'],)).fetchall()
-        em = "🔵" if team['side'] == 'CT' else "🔴"
-        for p in players:
-            kb.append([InlineKeyboardButton(text=f"{em} {p['nick']}", callback_data=f"old_{p['pid']}")])
-    kb.append([InlineKeyboardButton(text="🔙 Отмена", callback_data="admin")])
-    conn.close()
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption=f"🔄 Выберите игрока для замены в лобби #{rid}:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
-    await state.set_state(Replace.old)
-
-@dp.callback_query(lambda c: c.data.startswith("old_"), Replace.old)
-async def repl_old(cb: types.CallbackQuery, state: FSMContext):
-    old_id = int(cb.data.split("_")[1])
-    conn = get_db()
-    old_nick = conn.execute("SELECT nick FROM players WHERE id=?", (old_id,)).fetchone()
-    conn.close()
-    await state.update_data(old_id=old_id, old_nick=old_nick[0] if old_nick else "?")
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption=f"🔄 Замена {old_nick[0] if old_nick else 'игрока'}\nВведите ID или @username нового игрока:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Отмена", callback_data="admin")]]))
-    await state.set_state(Replace.new)
-
-@dp.message(Replace.new)
-async def repl_new(msg: types.Message, state: FSMContext):
-    query = msg.text.strip()
-    p = find_player(query)
-    if not p:
-        await msg.answer("❌ Игрок не найден"); await state.clear(); return
-    banned, until, _ = is_banned(p['id'])
-    if banned:
-        await msg.answer(f"❌ Игрок заблокирован до {until}"); await state.clear(); return
-    data = await state.get_data()
-    conn = get_db()
-    if conn.execute("SELECT 1 FROM room_players WHERE room=? AND pid=?", (data['repl_rid'], p['id'])).fetchone():
-        await msg.answer("❌ Игрок уже в этом лобби"); conn.close(); await state.clear(); return
-    conn.close()
-    await state.update_data(new_id=p['id'], new_nick=p['nick'], new_elo=p['elo'])
-    data = await state.get_data()
-    await msg.answer_photo(MAIN_MENU_IMAGE, caption=f"🔄 Подтвердите замену:\n❌ {data['old_nick']}\n✅ {data['new_nick']} (ELO: {data['new_elo']})\nЛобби #{data['repl_rid']}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Подтвердить", callback_data="repl_ok"), InlineKeyboardButton(text="❌ Отмена", callback_data="admin")]]))
-    await state.set_state(Replace.confirm)
-
-@dp.callback_query(lambda c: c.data == "repl_ok", Replace.confirm)
-async def repl_ok(cb: types.CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    rid, old_id, new_id = data['repl_rid'], data['old_id'], data['new_id']
-    old_nick, new_nick, new_elo = data['old_nick'], data['new_nick'], data.get('new_elo', 0)
-    conn = get_db()
-    team = conn.execute("SELECT t.id, t.side FROM teams t INNER JOIN team_players tp ON t.id = tp.team WHERE tp.pid = ? AND t.room = ?", (old_id, rid)).fetchone()
-    if not team:
-        await cb.answer("❌ Игрок не найден в командах", show_alert=True)
-        conn.close()
-        await state.clear()
-        return
-    conn.execute("UPDATE team_players SET pid=?, nick=?, elo=? WHERE team=? AND pid=?", (new_id, new_nick, new_elo, team['id'], old_id))
-    conn.execute("UPDATE room_players SET pid=?, nick=? WHERE room=? AND pid=?", (new_id, new_nick, rid, old_id))
-    conn.commit()
-    conn.close()
-    side_emoji = "🔵" if team['side'] == 'CT' else "🔴"
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption=f"✅ Замена выполнена!\n{old_nick} → {new_nick}\n{side_emoji} {team['side']}", reply_markup=admin_kb())
-    try: await bot.send_message(new_id, f"🔄 Вы добавлены в лобби #{rid}!\n{side_emoji} {team['side']}")
-    except: pass
-    try: await bot.send_message(old_id, f"ℹ️ Вас заменили в лобби #{rid} на игрока {new_nick}")
-    except: pass
-    await state.clear()
-
-# ---------- НАЗНАЧИТЬ / СНЯТЬ АДМИНА ----------
-@dp.callback_query(lambda c: c.data == "a_assign")
-async def a_assign(cb: types.CallbackQuery, state: FSMContext):
-    if not await is_admin(cb.from_user.id): return
-    await cb.message.answer("Введите ID или никнейм пользователя для назначения админом:")
-    await state.set_state(AdminFSM.assign)
-
-@dp.message(AdminFSM.assign)
-async def do_assign(msg: types.Message, state: FSMContext):
-    query = msg.text.strip()
-    p = find_player(query)
-    if not p:
-        await msg.answer("❌ Игрок не найден"); await state.clear(); return
-    conn = get_db()
-    conn.execute("UPDATE players SET role='admin' WHERE id=?", (p['id'],))
-    conn.commit()
-    conn.close()
-    await msg.answer(f"✅ {p['nick']} теперь админ")
-    await state.clear()
-
-@dp.callback_query(lambda c: c.data == "a_revoke")
-async def a_revoke(cb: types.CallbackQuery, state: FSMContext):
-    if not await is_director(cb.from_user.id):
-        await cb.answer("❌ Только руководитель может снимать админов", show_alert=True); return
-    await cb.message.answer("Введите ID или никнейм админа для снятия:")
-    await state.set_state(AdminFSM.revoke)
-
-@dp.message(AdminFSM.revoke)
-async def do_revoke(msg: types.Message, state: FSMContext):
-    query = msg.text.strip()
-    p = find_player(query)
-    if not p:
-        await msg.answer("❌ Игрок не найден"); await state.clear(); return
-    if p['role'] != 'admin':
-        await msg.answer("❌ Этот пользователь не админ"); await state.clear(); return
-    conn = get_db()
-    conn.execute("UPDATE players SET role='player' WHERE id=?", (p['id'],))
-    conn.commit()
-    conn.close()
-    await msg.answer(f"✅ Администратор {p['nick']} снят")
-    await state.clear()
-
-# ---------- БАН (по ID или нику) (от 10 минут до 1 месяца) ----------
-@dp.callback_query(lambda c: c.data == "a_ban")
-async def a_ban(cb: types.CallbackQuery, state: FSMContext):
-    if not await is_admin(cb.from_user.id): return
-    await cb.message.answer("Введите ID или никнейм игрока для бана:")
-    await state.set_state(AdminFSM.ban_user)
-
-@dp.message(AdminFSM.ban_user)
-async def ban_user(msg: types.Message, state: FSMContext):
-    query = msg.text.strip()
-    p = find_player(query)
-    if not p:
-        await msg.answer("❌ Игрок не найден"); await state.clear(); return
-    if p['role'] in ['admin','director']:
-        await msg.answer("❌ Нельзя забанить администратора"); await state.clear(); return
-    await state.update_data(ban_id=p['id'])
-    await msg.answer(f"📝 Причина бана для {p['nick']}:")
-    await state.set_state(AdminFSM.ban_reason)
-
-@dp.message(AdminFSM.ban_reason)
-async def ban_reason(msg: types.Message, state: FSMContext):
-    await state.update_data(ban_reason=msg.text.strip())
-    await msg.answer("🔨 Срок бана:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⏱ 10 минут", callback_data="ban_10")],
-        [InlineKeyboardButton(text="🕐 1 час", callback_data="ban_60")],
-        [InlineKeyboardButton(text="📅 1 день", callback_data="ban_1440")],
-        [InlineKeyboardButton(text="📆 1 неделя", callback_data="ban_10080")],
-        [InlineKeyboardButton(text="🗓 1 месяц", callback_data="ban_43200")],
-        [InlineKeyboardButton(text="🔙 Отмена", callback_data="admin")]
-    ]))
-    await state.set_state(AdminFSM.ban_dur)
-
-@dp.callback_query(lambda c: c.data.startswith("ban_"), AdminFSM.ban_dur)
-async def ban_dur(cb: types.CallbackQuery, state: FSMContext):
-    mins = int(cb.data.split("_")[1])
-    data = await state.get_data()
-    uid, reason = data['ban_id'], data['ban_reason']
-    until = (datetime.now() + timedelta(minutes=mins)).isoformat()
-    conn = get_db()
-    conn.execute("UPDATE players SET banned=1, ban_till=? WHERE id=?", (until, uid))
-    conn.execute("INSERT OR REPLACE INTO bans VALUES (?,?,?,?)", (uid, until, reason, cb.from_user.full_name))
-    conn.commit()
-    p = conn.execute("SELECT nick FROM players WHERE id=?", (uid,)).fetchone()
-    conn.close()
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption=f"🔨 {p['nick']} заблокирован", reply_markup=admin_kb())
-    await state.clear()
-
-# ---------- РАЗБАН (по ID или нику) ----------
-@dp.callback_query(lambda c: c.data == "a_unban")
-async def a_unban(cb: types.CallbackQuery, state: FSMContext):
-    if not await is_admin(cb.from_user.id): return
-    await cb.message.answer("Введите ID или никнейм игрока для разбана:")
-    await state.set_state(AdminFSM.unban_user)
-
-@dp.message(AdminFSM.unban_user)
-async def unban_user(msg: types.Message, state: FSMContext):
-    query = msg.text.strip()
-    p = find_player(query)
-    if not p:
-        await msg.answer("❌ Игрок не найден"); await state.clear(); return
-    conn = get_db()
-    conn.execute("UPDATE players SET banned=0, ban_till=NULL WHERE id=?", (p['id'],))
-    conn.execute("DELETE FROM bans WHERE pid=?", (p['id'],))
-    conn.commit()
-    conn.close()
-    await msg.answer(f"✅ {p['nick']} разблокирован")
-    await state.clear()
-
-# ---------- PREMIUM (по ID или нику) ----------
-@dp.callback_query(lambda c: c.data == "a_prem")
-async def a_prem(cb: types.CallbackQuery, state: FSMContext):
-    if not await is_admin(cb.from_user.id): return
-    await cb.message.answer("Введите ID или никнейм для выдачи Premium:")
-    await state.set_state(AdminFSM.prem)
-
-@dp.message(AdminFSM.prem)
-async def do_prem(msg: types.Message, state: FSMContext):
-    query = msg.text.strip()
-    p = find_player(query)
-    if not p:
-        await msg.answer("❌ Игрок не найден"); await state.clear(); return
-    until = (datetime.now() + timedelta(days=30)).isoformat()
-    conn = get_db()
-    conn.execute("UPDATE players SET prem_till=? WHERE id=?", (until, p['id']))
-    conn.commit()
-    conn.close()
-    await msg.answer(f"✅ Premium выдан {p['nick']} на 1 месяц")
-    await state.clear()
-
-# ---------- НАЗАД ----------
-@dp.callback_query(lambda c: c.data == "back")
-async def back(cb: types.CallbackQuery):
-    conn = get_db()
-    p = conn.execute("SELECT * FROM players WHERE id=?", (cb.from_user.id,)).fetchone()
-    conn.close()
-    if p:
-        role_display = ROLE_NAMES.get(p['role'], 'Игрок')
-        cap = f"🎮 {PROJECT_NAME}\n👤 {p['nick']}\n🎭 Роль: {role_display}\n🏅 {p['rank']} | ELO: {p['elo']}"
+    if not await check_subscription(bot, user_id):
+        markup = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Подписаться на канал", url=f"https://t.me/{CHANNEL_USERNAME[1:]}")],
+            [InlineKeyboardButton(text="🔎 Проверить подписку", callback_data="check_sub")]
+        ])
+        await message.answer(WELCOME_TEXT + "\n\nДля доступа подпишитесь на @testhp404bot", reply_markup=markup)
     else:
-        cap = f"🎮 {PROJECT_NAME}"
-    await cb.message.delete()
-    await bot.send_photo(cb.from_user.id, MAIN_MENU_IMAGE, caption=cap, reply_markup=menu(cb.from_user.id))
+        await message.answer(WELCOME_TEXT)
+        await start_registration(message, state)
 
-# ---------- ЗАПУСК ----------
-async def main():
-    init_db()
-    print(f"🔥 {PROJECT_NAME} ЗАПУЩЕН! nelinner – бессменный руководитель")
-    while True:
+@dp.callback_query(F.data == "check_sub")
+async def check_sub_callback(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    if await check_subscription(bot, callback.from_user.id):
+        await callback.message.delete()
+        await start_registration(callback.message, state)
+    else:
+        await callback.answer("❌ Вы не подписаны!", show_alert=True)
+
+async def start_registration(message: Message, state: FSMContext):
+    await message.answer("Введи игровой ник:")
+    await state.set_state(RegStates.waiting_nickname)
+
+@dp.message(RegStates.waiting_nickname)
+async def reg_nickname(message: Message, state: FSMContext):
+    await state.update_data(nickname=message.text)
+    await message.answer("Введи игровой ID (число):")
+    await state.set_state(RegStates.waiting_game_id)
+
+@dp.message(RegStates.waiting_game_id)
+async def reg_game_id(message: Message, state: FSMContext):
+    if not message.text.isdigit():
+        await message.answer("ID должен быть числом.")
+        return
+    data = await state.get_data()
+    await state.update_data(game_id=message.text)
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить", callback_data="confirm_reg")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_reg")]
+    ])
+    await message.answer(f"Ник: {data['nickname']}\nID: {message.text}", reply_markup=markup)
+    await state.set_state(RegStates.confirm)
+
+@dp.callback_query(RegStates.confirm, F.data == "confirm_reg")
+async def reg_confirm(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("INSERT OR REPLACE INTO users (user_id, nickname, game_id) VALUES (?,?,?)",
+                         (callback.from_user.id, data['nickname'], data['game_id']))
+        await db.commit()
+    await callback.message.delete()
+    await callback.message.answer("Регистрация завершена!", reply_markup=main_keyboard())
+    await state.clear()
+
+@dp.callback_query(F.data == "cancel_reg")
+async def reg_cancel(callback: CallbackQuery, state: FSMContext):
+    await callback.message.delete()
+    await callback.message.answer("Регистрация отменена.")
+    await state.clear()
+
+# --- ПРОФИЛЬ ---
+@dp.message(F.text == "👤 Профиль")
+async def profile(message: Message, bot: Bot):
+    user_id = message.from_user.id
+    acc = await db_get_account(user_id)
+    if not acc:
+        await message.answer("Вы не зарегистрированы. /start")
+        return
+    player = await db_get_player(user_id) or {}
+    player['user_id'] = user_id
+    player['avatar_file_id'] = acc.get('avatar_file_id')
+    player['avatar_path'] = None
+    try:
+        img = await generate_profile_image(player, acc, bot)
+        if img is None:
+            raise Exception("Генерация вернула None")
+        temp_path = save_image_temp(img)
+        bio = FSInputFile(temp_path)
+        elo = player.get('elo', 0)
+        rank = (await get_elo_rank(user_id))[1]
+        kd = player['kills'] / max(1, player['deaths'])
+        premium = "✅" if await is_premium(user_id) else "❌"
+        verified = "✅" if await is_verified(user_id) else "❌"
+        caption = (
+            f"🪪 {acc['nickname']}\n"
+            f"🔗 ID: {acc['game_id']}\n"
+            f"🔫 K/D: {kd:.2f}\n"
+            f"🏆 Место в топе: #{rank}\n"
+            f"⭐️ Premium: {premium}\n"
+            f"✊ Количество ELO: {elo}\n"
+            f"✅ Верификация: {verified}"
+        )
+        await message.answer_photo(bio, caption=caption)
+        os.unlink(temp_path)
+    except Exception as e:
+        logging.error(f"Ошибка профиля: {e}\n{traceback.format_exc()}")
+        await message.answer("Ошибка создания карточки. Попробуйте позже.")
+
+@dp.message(F.text == "🖼 Установить аватар")
+async def set_avatar_start(message: Message, state: FSMContext):
+    await message.answer("Отправьте изображение для аватара.")
+    await state.set_state(AvatarUpload.waiting_photo)
+
+@dp.message(AvatarUpload.waiting_photo, F.photo)
+async def avatar_photo_handler(message: Message, state: FSMContext):
+    file_id = message.photo[-1].file_id
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("UPDATE users SET avatar_file_id=? WHERE user_id=?", (file_id, message.from_user.id))
+        await db.commit()
+    await message.answer("✅ Аватар обновлён!", reply_markup=main_keyboard())
+    await state.clear()
+
+@dp.message(AvatarUpload.waiting_photo, ~F.photo)
+async def avatar_not_photo(message: Message):
+    await message.answer("Пожалуйста, отправьте изображение.")
+
+# --- ЛОББИ ---
+async def update_lobby_image(bot: Bot, lobby_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT message_id, format, map, host_id FROM lobbies WHERE id=?", (lobby_id,))
+        lobby = await cursor.fetchone()
+        if not lobby: return
+        msg_id, fmt, map_name, host_id = lobby
+        cursor = await db.execute("SELECT user_id FROM lobby_players WHERE lobby_id=?", (lobby_id,))
+        players = [row[0] for row in await cursor.fetchall()]
+        lobby_data = {
+            "number": lobby_id,
+            "format": fmt,
+            "map": map_name,
+            "host_id": host_id,
+            "registered_players": players
+        }
         try:
-            await dp.start_polling(bot)
+            img = await generate_lobby_image(lobby_data, bot)
+            if not img: return
+            temp_path = save_image_temp(img)
+            bio = FSInputFile(temp_path)
+            markup = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✊ Присоединиться", callback_data=f"join_{lobby_id}")],
+                [InlineKeyboardButton(text="🔙 Выйти из лобби", callback_data=f"leave_{lobby_id}")]
+            ])
+            if msg_id:
+                try: await bot.delete_message(chat_id=CHANNEL_USERNAME, message_id=msg_id)
+                except: pass
+            msg = await bot.send_photo(chat_id=CHANNEL_USERNAME, photo=bio,
+                                       caption=f"Лобби #{lobby_id} | {fmt} | {map_name}",
+                                       reply_markup=markup)
+            await db.execute("UPDATE lobbies SET message_id=? WHERE id=?", (msg.message_id, lobby_id))
+            await db.commit()
+            os.unlink(temp_path)
         except Exception as e:
-            print(f"Ошибка: {e}")
-            await asyncio.sleep(5)
+            logging.error(f"Ошибка публикации лобби: {e}\n{traceback.format_exc()}")
+            try:
+                await bot.send_message(host_id, "⚠️ Не удалось опубликовать лобби в канале. Проверьте права бота.")
+            except: pass
+
+@dp.message(F.text == "➕ Создать матч")
+async def create_match(message: Message, state: FSMContext):
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="5x5", callback_data="format_5x5")],
+        [InlineKeyboardButton(text="2x2", callback_data="format_2x2")],
+        [InlineKeyboardButton(text="1x1", callback_data="format_1x1")]
+    ])
+    await message.answer("Выбери формат:", reply_markup=markup)
+    await state.set_state(LobbyStates.choosing_format)
+
+@dp.callback_query(LobbyStates.choosing_format)
+async def format_chosen(callback: CallbackQuery, state: FSMContext):
+    fmt = callback.data.split("_")[1]
+    await state.update_data(format=fmt)
+    await callback.message.delete()
+    maps = {"5x5": ["Dune","Sandstone","Rust","Province","Hanami","Breeze","Prison"],
+            "2x2": ["Dune","Sandstone","Rust","Province","Hanami","Breeze","Prison"],
+            "1x1": ["Bridge","Pool","Cableway","Pipeline","Village","Arena"]}
+    builder = InlineKeyboardBuilder()
+    for m in maps[fmt]:
+        builder.button(text=m, callback_data=f"map_{m}")
+    builder.adjust(2)
+    await callback.message.answer("Выбери карту:", reply_markup=builder.as_markup())
+    await state.set_state(LobbyStates.choosing_map)
+
+@dp.callback_query(LobbyStates.choosing_map)
+async def map_chosen(callback: CallbackQuery, state: FSMContext):
+    map_name = callback.data.split("_", 1)[1]
+    data = await state.get_data()
+    fmt = data['format']
+    await state.update_data(map=map_name)
+    guide = {
+        "5x5": "1. Выберите формат «Турнир»\n2. 13 раундов\n3. Баланс до 16к",
+        "2x2": "1. Формат «Союзники»\n2. 13 раундов\n3. Баланс 16к",
+        "1x1": "1. Формат «Дуэли»\n2. Раунды по умолчанию"
+    }
+    text = f"⚙️ Настройки ({fmt})\n\n{guide[fmt]}\n\nКарта: {map_name}\nГотов создать лобби?"
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Создать", callback_data="create_lobby")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_lobby")]
+    ])
+    await callback.message.delete()
+    await callback.message.answer(text, reply_markup=markup)
+    await state.set_state(LobbyStates.creating_lobby)
+
+@dp.callback_query(LobbyStates.creating_lobby, F.data == "create_lobby")
+async def lobby_created(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    fmt, map_name = data['format'], data['map']
+    host_id = callback.from_user.id
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("INSERT INTO lobbies (host_id, format, map) VALUES (?,?,?)", (host_id, fmt, map_name))
+        lobby_id = cursor.lastrowid
+        await db.execute("INSERT INTO lobby_players VALUES (?,?,0)", (lobby_id, host_id))
+        await db.commit()
+    await update_lobby_image(bot, lobby_id)
+    await callback.message.delete()
+    await callback.message.answer(f"✅ Лобби #{lobby_id} создано!", reply_markup=back_to_menu())
+    await state.clear()
+
+@dp.callback_query(F.data == "cancel_lobby")
+async def cancel_lobby(callback: CallbackQuery, state: FSMContext):
+    await callback.message.delete()
+    await callback.message.answer("Создание отменено.", reply_markup=main_keyboard())
+    await state.clear()
+
+@dp.callback_query(F.data.startswith("join_"))
+async def join_lobby(callback: CallbackQuery, bot: Bot):
+    lobby_id = int(callback.data.split("_")[1])
+    user_id = callback.from_user.id
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT format, status FROM lobbies WHERE id=?", (lobby_id,))
+        lobby = await cursor.fetchone()
+        if not lobby or lobby[1] != 'open':
+            await callback.answer("Лобби закрыто.", show_alert=True)
+            return
+        fmt = lobby[0]
+        needed = {"5x5":10, "2x2":4, "1x1":2}[fmt]
+        cursor = await db.execute("SELECT * FROM lobby_players WHERE lobby_id=? AND user_id=?", (lobby_id, user_id))
+        if await cursor.fetchone():
+            await callback.answer("Ты уже в лобби.", show_alert=True)
+            return
+        cursor = await db.execute("SELECT COUNT(*) FROM lobby_players WHERE lobby_id=?", (lobby_id,))
+        count = (await cursor.fetchone())[0]
+        if count >= needed:
+            await callback.answer("Лобби заполнено.", show_alert=True)
+            return
+        await db.execute("INSERT INTO lobby_players VALUES (?,?,0)", (lobby_id, user_id))
+        await db.commit()
+    await update_lobby_image(bot, lobby_id)
+    if count+1 == needed:
+        cursor = await db.execute("SELECT host_id FROM lobbies WHERE id=?", (lobby_id,))
+        host_id = (await cursor.fetchone())[0]
+        try:
+            await bot.send_message(host_id, f"Лобби #{lobby_id} заполнено! Жеребьёвка.",
+                                   reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                       [InlineKeyboardButton(text="🔄 Жеребьёвка", callback_data=f"shuffle_{lobby_id}")]
+                                   ]))
+        except: pass
+    await callback.answer("Ты присоединился!")
+
+@dp.callback_query(F.data.startswith("leave_"))
+async def leave_lobby(callback: CallbackQuery, bot: Bot):
+    lobby_id = int(callback.data.split("_")[1])
+    user_id = callback.from_user.id
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("DELETE FROM lobby_players WHERE lobby_id=? AND user_id=?", (lobby_id, user_id))
+        await db.commit()
+    await update_lobby_image(bot, lobby_id)
+    await callback.answer("Ты вышел.")
+
+@dp.callback_query(F.data.startswith("shuffle_"))
+async def shuffle_lobby(callback: CallbackQuery, bot: Bot):
+    lobby_id = int(callback.data.split("_")[1])
+    user_id = callback.from_user.id
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT host_id, format, map, message_id FROM lobbies WHERE id=?", (lobby_id,))
+        lobby = await cursor.fetchone()
+        if not lobby or lobby[0] != user_id:
+            await callback.answer("Только хост может.", show_alert=True)
+            return
+        host_id, fmt, map_name, msg_id = lobby
+        cursor = await db.execute("SELECT user_id FROM lobby_players WHERE lobby_id=?", (lobby_id,))
+        players = [row[0] for row in await cursor.fetchall()]
+        random.shuffle(players)
+        half = len(players)//2
+        team1, team2 = players[:half], players[half:]
+        for uid in team1:
+            await db.execute("UPDATE lobby_players SET team=1 WHERE lobby_id=? AND user_id=?", (lobby_id, uid))
+        for uid in team2:
+            await db.execute("UPDATE lobby_players SET team=2 WHERE lobby_id=? AND user_id=?", (lobby_id, uid))
+        await db.execute("UPDATE lobbies SET status='in_progress' WHERE id=?", (lobby_id,))
+        await db.commit()
+
+    teams = {}
+    for uid in team1: teams[uid] = "CT"
+    for uid in team2: teams[uid] = "T"
+    draw_data = {"number": lobby_id, "map": map_name, "format": fmt, "teams": teams, "host_id": host_id}
+    try:
+        img = await generate_draft_image(draw_data, bot)
+        if img:
+            temp_path = save_image_temp(img)
+            bio = FSInputFile(temp_path)
+            if msg_id:
+                try: await bot.delete_message(chat_id=CHANNEL_USERNAME, message_id=msg_id)
+                except: pass
+            await bot.send_photo(chat_id=CHANNEL_USERNAME, photo=bio,
+                                 caption=f"⚔️ Жеребьёвка лобби #{lobby_id}")
+            os.unlink(temp_path)
+    except Exception as e:
+        logging.error(f"Ошибка жеребьёвки: {e}")
+
+    for uid in players:
+        try: await bot.send_message(uid, f"Лобби #{lobby_id}: ты в {'защите' if uid in team1 else 'атаке'}. Игра началась!")
+        except: pass
+    await bot.send_message(user_id, "Матч начался! Пришли скриншот результатов /result")
+    await callback.answer("Жеребьёвка проведена!")
+
+@dp.message(F.text == "🔍 Найти матч")
+async def find_match(message: Message):
+    try:
+        async with aiosqlite.connect(DB_NAME) as db:
+            cursor = await db.execute("SELECT id, format, map FROM lobbies WHERE status='open' ORDER BY created_at DESC LIMIT 10")
+            lobbies = await cursor.fetchall()
+        if not lobbies:
+            await message.answer("Нет открытых лобби.")
+            return
+        for lid, fmt, map_name in lobbies:
+            async with aiosqlite.connect(DB_NAME) as db:
+                cursor = await db.execute("SELECT COUNT(*) FROM lobby_players WHERE lobby_id=?", (lid,))
+                count = (await cursor.fetchone())[0]
+            needed = {"5x5":10, "2x2":4, "1x1":2}.get(fmt, 10)
+            markup = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✊ Присоединиться", callback_data=f"join_{lid}")],
+                [InlineKeyboardButton(text="🔙 Выйти", callback_data=f"leave_{lid}")]
+            ])
+            await message.answer(f"Лобби #{lid} ({fmt})\nКарта: {map_name}\nИгроков: {count}/{needed}", reply_markup=markup)
+    except Exception as e:
+        logging.error(f"Ошибка поиска лобби: {e}")
+        await message.answer("Ошибка при поиске лобби.")
+
+# --- РЕЗУЛЬТАТЫ ---
+@dp.message(Command("result"))
+async def result_command(message: Message, state: FSMContext):
+    await message.answer("Пришли скриншот результатов.")
+    await state.set_state(ResultStates.waiting_screenshot)
+
+@dp.message(ResultStates.waiting_screenshot, F.photo)
+async def got_screenshot(message: Message, state: FSMContext):
+    await state.update_data(screenshot=message.photo[-1].file_id)
+    await message.answer("Введи результаты: ID киллы смерти (каждая строка)")
+    await state.set_state(ResultStates.entering_results)
+
+@dp.message(ResultStates.entering_results)
+async def process_results(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    screenshot = data['screenshot']
+    lines = message.text.strip().split('\n')
+    result_text = "🏁 Результаты:\n"
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 3:
+            uid, k, d = parts[0], int(parts[1]), int(parts[2])
+            change = k*10 - d*5
+            async with aiosqlite.connect(DB_NAME) as db:
+                await db.execute("UPDATE users SET elo=elo+?, kills=kills+?, deaths=deaths+?, matches_played=matches_played+1 WHERE user_id=?",
+                                 (change, k, d, uid))
+                await db.commit()
+            result_text += f"ID {uid}: {k}/{d} (ELO {change:+d})\n"
+    try:
+        await bot.send_photo(chat_id=CHANNEL_USERNAME, photo=screenshot, caption=result_text)
+    except:
+        await bot.send_message(chat_id=CHANNEL_USERNAME, text=result_text)
+    await message.answer("Сохранено.", reply_markup=main_keyboard())
+    await state.clear()
+
+# --- ТИКЕТЫ (полный код) ---
+@dp.message(F.text == "🎟 Тикет поддержки")
+async def ticket_menu(message: Message):
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="1. Жалоба на игрока", callback_data="ticket_player")],
+        [InlineKeyboardButton(text="2. Жалоба на хоста", callback_data="ticket_host")],
+        [InlineKeyboardButton(text="3. Жалоба на администрацию", callback_data="ticket_admin")],
+        [InlineKeyboardButton(text="4. Вопросы по проекту", callback_data="ticket_faq")],
+        [InlineKeyboardButton(text="5. Верификация", callback_data="ticket_verify")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+    ])
+    await message.answer("Тикет:", reply_markup=markup)
+
+@dp.callback_query(F.data == "ticket_player")
+async def ticket_player(callback: CallbackQuery, state: FSMContext):
+    await callback.message.delete()
+    await callback.message.answer("Введи ник игрока:")
+    await state.set_state(TicketPlayerStates.nick)
+
+@dp.message(TicketPlayerStates.nick)
+async def player_nick(message: Message, state: FSMContext):
+    await state.update_data(target_nick=message.text)
+    await message.answer("Опиши жалобу:")
+    await state.set_state(TicketPlayerStates.description)
+
+@dp.message(TicketPlayerStates.description)
+async def player_desc(message: Message, state: FSMContext):
+    await state.update_data(description=message.text)
+    await message.answer("От кого (твой ник):")
+    await state.set_state(TicketPlayerStates.from_nick)
+
+@dp.message(TicketPlayerStates.from_nick)
+async def player_from(message: Message, state: FSMContext):
+    await state.update_data(from_nick=message.text)
+    await message.answer("Прикрепи скриншот (или '-')")
+    await state.set_state(TicketPlayerStates.photo)
+
+@dp.message(TicketPlayerStates.photo)
+async def player_photo(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    photo_id = message.photo[-1].file_id if message.photo else "нет"
+    content = f"👤 Жалоба на игрока\nНик цели: {data['target_nick']}\nОписание: {data['description']}\nОт: {data['from_nick']}"
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("INSERT INTO tickets (user_id, type, content) VALUES (?, 'player', ?)", (message.from_user.id, content))
+        await db.commit()
+    for admin_id in await get_admin_ids():
+        try:
+            if photo_id != "нет": await bot.send_photo(admin_id, photo_id, caption=content)
+            else: await bot.send_message(admin_id, content)
+        except: pass
+    await message.answer("Отправлено.", reply_markup=main_keyboard())
+    await state.clear()
+
+@dp.callback_query(F.data == "ticket_host")
+async def ticket_host(callback: CallbackQuery, state: FSMContext):
+    await callback.message.delete()
+    await callback.message.answer("Введи ник хоста:")
+    await state.set_state(TicketHostStates.host_nick)
+@dp.message(TicketHostStates.host_nick)
+async def host_nick(message: Message, state: FSMContext):
+    await state.update_data(host_nick=message.text)
+    await message.answer("Номер лобби:")
+    await state.set_state(TicketHostStates.lobby_number)
+@dp.message(TicketHostStates.lobby_number)
+async def host_lobby(message: Message, state: FSMContext):
+    if not message.text.isdigit(): await message.answer("Число."); return
+    await state.update_data(lobby_number=message.text)
+    await message.answer("Описание:")
+    await state.set_state(TicketHostStates.description)
+@dp.message(TicketHostStates.description)
+async def host_desc(message: Message, state: FSMContext):
+    await state.update_data(description=message.text)
+    await message.answer("Скриншот (или '-'):")
+    await state.set_state(TicketHostStates.photo)
+@dp.message(TicketHostStates.photo)
+async def host_photo(message: Message, state: FSMContext):
+    photo_id = message.photo[-1].file_id if message.photo else "нет"
+    await state.update_data(photo=photo_id)
+    await message.answer("От кого:")
+    await state.set_state(TicketHostStates.from_nick)
+@dp.message(TicketHostStates.from_nick)
+async def host_from(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    content = f"🎮 Жалоба на хоста\nНик: {data['host_nick']}\nЛобби: {data['lobby_number']}\nОписание: {data['description']}\nОт: {message.text}"
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("INSERT INTO tickets (user_id, type, content) VALUES (?, 'host', ?)", (message.from_user.id, content))
+        await db.commit()
+    for admin_id in await get_admin_ids():
+        try:
+            if data['photo'] != "нет": await bot.send_photo(admin_id, data['photo'], caption=content)
+            else: await bot.send_message(admin_id, content)
+        except: pass
+    await message.answer("Отправлено.", reply_markup=main_keyboard())
+    await state.clear()
+
+@dp.callback_query(F.data == "ticket_admin")
+async def ticket_admin(callback: CallbackQuery, state: FSMContext):
+    await callback.message.delete()
+    await callback.message.answer("Ник админа:")
+    await state.set_state(TicketAdminStates.admin_nick)
+@dp.message(TicketAdminStates.admin_nick)
+async def admin_nick(message: Message, state: FSMContext):
+    await state.update_data(admin_nick=message.text)
+    await message.answer("Описание:")
+    await state.set_state(TicketAdminStates.description)
+@dp.message(TicketAdminStates.description)
+async def admin_desc(message: Message, state: FSMContext):
+    await state.update_data(description=message.text)
+    await message.answer("От кого:")
+    await state.set_state(TicketAdminStates.from_nick)
+@dp.message(TicketAdminStates.from_nick)
+async def admin_from(message: Message, state: FSMContext):
+    await state.update_data(from_nick=message.text)
+    await message.answer("Скриншот:")
+    await state.set_state(TicketAdminStates.photo)
+@dp.message(TicketAdminStates.photo)
+async def admin_photo(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    photo_id = message.photo[-1].file_id if message.photo else "нет"
+    content = f"👮 Жалоба на админа\nНик: {data['admin_nick']}\nОписание: {data['description']}\nОт: {data['from_nick']}"
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("INSERT INTO tickets (user_id, type, content) VALUES (?, 'admin', ?)", (message.from_user.id, content))
+        await db.commit()
+    for admin_id in await get_admin_ids():
+        if await is_leader(admin_id):
+            try:
+                if photo_id != "нет": await bot.send_photo(admin_id, photo_id, caption=content)
+                else: await bot.send_message(admin_id, content)
+            except: pass
+    await message.answer("Отправлено.", reply_markup=main_keyboard())
+    await state.clear()
+
+@dp.callback_query(F.data == "ticket_faq")
+async def faq(callback: CallbackQuery):
+    await callback.message.edit_text("❓ FAQ:\n1. Как повысить ELO? – Играть.\n2. Верификация – требования в 5 пункте.\n3. Правила – в регламенте.", reply_markup=back_to_menu())
+
+@dp.callback_query(F.data == "ticket_verify")
+async def verify(callback: CallbackQuery):
+    text = ("Верификация:\nYouTube: 500 подписчиков, 800 просмотров, 2 видео в неделю.\n"
+            "TikTok: 500 сабов, 500 просмотров, 1 видео в неделю.")
+    await callback.message.edit_text(text, reply_markup=back_to_menu())
+
+# --- МАГАЗИН ---
+@dp.message(F.text == "🛒 Магазин")
+async def shop(message: Message):
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎨 Раздел профиля", callback_data="shop_profile")],
+        [InlineKeyboardButton(text="🛍 Прочие товары", callback_data="shop_other")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+    ])
+    await message.answer("Магазин:", reply_markup=markup)
+
+@dp.callback_query(F.data == "shop_profile")
+async def shop_profile(callback: CallbackQuery):
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Анимированная рамка", callback_data="buy_frame")],
+        [InlineKeyboardButton(text="Анимированный баннер", callback_data="buy_banner")],
+        [InlineKeyboardButton(text="Цветной ник", callback_data="buy_color_nick")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+    ])
+    await callback.message.edit_text("Товары для профиля:", reply_markup=markup)
+
+@dp.callback_query(F.data.startswith("buy_"))
+async def buy_item(callback: CallbackQuery):
+    item = callback.data[4:]
+    await callback.answer(f"Покупка '{item}' через {SHOP_BOT}.", show_alert=True)
+    await callback.message.answer("Регламент: покупайте в @hp404shopbot", reply_markup=back_to_menu())
+
+@dp.callback_query(F.data == "shop_other")
+async def shop_other(callback: CallbackQuery):
+    await callback.message.edit_text(f"Прочие товары (разбан, анмут, премиум) в {SHOP_BOT}", reply_markup=back_to_menu())
+
+# --- ТОП ---
+@dp.message(F.text == "🏆 Топ игроков FACEIT")
+async def top_players(message: Message):
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT user_id, nickname, elo FROM users ORDER BY elo DESC LIMIT 5")
+        top5 = await cursor.fetchall()
+    medals = ["🥇","🥈","🥉","🏆","🏆"]
+    text = "🏆 Топ FACEIT:\n"
+    for i, row in enumerate(top5):
+        text += f"{medals[i]} {row[1]} : {row[2]} ELO | TOP {i+1}\n"
+    text += "————————————————\n"
+    elo, rank = await get_elo_rank(message.from_user.id)
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT nickname FROM users WHERE user_id=?", (message.from_user.id,))
+        user = await cursor.fetchone()
+    if user:
+        text += f"🔎 Твоё место: #{rank}\n🪪 {user[0]}\n🔫 ELO: {elo}"
+    else:
+        text += "Ты не зарегистрирован."
+    await message.answer(text)
+
+@dp.message(F.text == "📰 Новости")
+async def news(message: Message):
+    await message.answer(f"Новости: {NEWS_CHANNEL}")
+
+@dp.message(F.text == "💬 Чат проекта")
+async def chat(message: Message):
+    await message.answer(f"Чат: {CHAT_LINK}")
+
+@dp.message(F.text == "📜 Регламент проекта")
+async def reglament(message: Message):
+    text = ("📜 РЕГЛАМЕНТ «404HP FACEIT»\n\n"
+            "1.1 Стороннее ПО – бан.\n"
+            "1.2 Запрос СС МС – обязателен.\n"
+            "1.3 Додж скрина – бан 3ч.\n"
+            "1.4 ПК/ноутбуки – навсегда.\n"
+            "1.5 Запись экрана – обязательна.\n"
+            "2.1 Оскорбления – бан.\n"
+            "2.2 Жалобы на админов – через тикет.\n"
+            "2.3 Выход из матча – бан 5ч.\n"
+            "2.4 Руина – бан.\n"
+            "2.5 Провокации – бан 1ч.\n"
+            "2.6 Оскорбление религии – вплоть до навсегда.")
+    await message.answer(text)
+
+# --- АДМИН-ПАНЕЛЬ (полная) ---
+@dp.message(F.text == "🛠 Админ-панель")
+async def admin_panel(message: Message):
+    if not await is_admin(message.from_user.id):
+        await message.answer("Нет прав.")
+        return
+    await message.answer("Админ-панель", reply_markup=admin_panel_keyboard())
+
+async def _ask_nickname_for(message: Message, state: FSMContext, action: str):
+    await state.update_data(action=action)
+    await message.answer("Введи ник игрока:")
+    await state.set_state(AdminNickInput.waiting_nickname)
+
+async def _process_nickname(message: Message, state: FSMContext, bot: Bot):
+    action = (await state.get_data()).get('action')
+    nickname = message.text.strip()
+    user_id = await find_user_by_nickname(nickname)
+    if not user_id:
+        await message.answer(f"Игрок с ником '{nickname}' не найден.")
+        await state.clear()
+        return
+    await state.update_data(user_id=user_id)
+    if action == "give_premium":
+        await _give_premium(message, state, bot, user_id)
+    elif action == "remove_premium":
+        await _remove_premium(message, state, bot, user_id)
+    elif action == "give_verify":
+        await _give_verify(message, state, bot, user_id)
+    elif action == "remove_verify":
+        await _remove_verify(message, state, bot, user_id)
+    elif action == "ban":
+        await state.update_data(ban_user_id=user_id)
+        await message.answer("Введи причину бана:")
+        await state.set_state(AdminReasonInput.waiting_reason)
+    elif action == "unban":
+        await _unban(message, state, bot, user_id)
+    elif action == "add_admin":
+        await _add_admin(message, state, bot, user_id)
+    elif action == "remove_admin":
+        await _remove_admin(message, state, bot, user_id)
+    await state.clear()
+
+async def _give_premium(message: Message, state: FSMContext, bot: Bot, user_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("UPDATE users SET premium=1 WHERE user_id=?", (user_id,))
+        await db.commit()
+    await message.answer(f"✅ Премиум выдан пользователю {user_id}.", reply_markup=main_keyboard())
+    try: await bot.send_message(user_id, "🎉 Вам выдан премиум статус!")
+    except: pass
+
+async def _remove_premium(message: Message, state: FSMContext, bot: Bot, user_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("UPDATE users SET premium=0 WHERE user_id=?", (user_id,))
+        await db.commit()
+    await message.answer(f"✅ Премиум снят с пользователя {user_id}.", reply_markup=main_keyboard())
+    try: await bot.send_message(user_id, "💔 Ваш премиум статус был снят.")
+    except: pass
+
+async def _give_verify(message: Message, state: FSMContext, bot: Bot, user_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("UPDATE users SET verified=1 WHERE user_id=?", (user_id,))
+        await db.commit()
+    await message.answer(f"✅ Верификация выдана пользователю {user_id}.", reply_markup=main_keyboard())
+    try: await bot.send_message(user_id, "✅ Вы получили верификацию! Теперь у вас галочка рядом с ником.")
+    except: pass
+
+async def _remove_verify(message: Message, state: FSMContext, bot: Bot, user_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("UPDATE users SET verified=0 WHERE user_id=?", (user_id,))
+        await db.commit()
+    await message.answer(f"✅ Верификация снята с пользователя {user_id}.", reply_markup=main_keyboard())
+    try: await bot.send_message(user_id, "❌ Ваша верификация была снята.")
+    except: pass
+
+async def _unban(message: Message, state: FSMContext, bot: Bot, user_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("DELETE FROM bans WHERE user_id=?", (user_id,))
+        await db.commit()
+    await message.answer(f"✅ Пользователь {user_id} разбанен.", reply_markup=main_keyboard())
+    try: await bot.send_message(user_id, "🔓 Вы были разбанены и снова можете пользоваться ботом.")
+    except: pass
+
+async def _add_admin(message: Message, state: FSMContext, bot: Bot, user_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("INSERT OR REPLACE INTO admins VALUES (?, 'admin')", (user_id,))
+        await db.commit()
+    await message.answer(f"✅ Пользователь {user_id} назначен администратором.", reply_markup=main_keyboard())
+    try: await bot.send_message(user_id, "🛡️ Вы были назначены администратором проекта 404hp FACEIT.")
+    except: pass
+
+async def _remove_admin(message: Message, state: FSMContext, bot: Bot, user_id: int):
+    if user_id == message.from_user.id:
+        await message.answer("Нельзя удалить самого себя.")
+        return
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT role FROM admins WHERE user_id=?", (user_id,))
+        row = await cursor.fetchone()
+        if row and row[0] == 'leader':
+            await message.answer("Нельзя удалить руководителя.")
+            return
+        await db.execute("DELETE FROM admins WHERE user_id=?", (user_id,))
+        await db.commit()
+    await message.answer(f"✅ Пользователь {user_id} снят с должности администратора.", reply_markup=main_keyboard())
+    try: await bot.send_message(user_id, "⚠️ Вы были сняты с должности администратора.")
+    except: pass
+
+@dp.callback_query(F.data == "admin_give_premium")
+async def give_premium_cb(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id): return
+    await callback.message.delete()
+    await _ask_nickname_for(callback.message, state, "give_premium")
+
+@dp.callback_query(F.data == "admin_remove_premium")
+async def remove_premium_cb(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id): return
+    await callback.message.delete()
+    await _ask_nickname_for(callback.message, state, "remove_premium")
+
+@dp.callback_query(F.data == "admin_give_verify")
+async def give_verify_cb(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id): return
+    await callback.message.delete()
+    await _ask_nickname_for(callback.message, state, "give_verify")
+
+@dp.callback_query(F.data == "admin_remove_verify")
+async def remove_verify_cb(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id): return
+    await callback.message.delete()
+    await _ask_nickname_for(callback.message, state, "remove_verify")
+
+@dp.callback_query(F.data == "admin_ban")
+async def ban_cb(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id): return
+    await callback.message.delete()
+    await _ask_nickname_for(callback.message, state, "ban")
+
+@dp.callback_query(F.data == "admin_unban")
+async def unban_cb(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id): return
+    await callback.message.delete()
+    await _ask_nickname_for(callback.message, state, "unban")
+
+@dp.callback_query(F.data == "admin_add_admin")
+async def add_admin_cb(callback: CallbackQuery, state: FSMContext):
+    if not await is_leader(callback.from_user.id):
+        await callback.answer("Только руководитель.", show_alert=True)
+        return
+    await callback.message.delete()
+    await _ask_nickname_for(callback.message, state, "add_admin")
+
+@dp.callback_query(F.data == "admin_remove_admin")
+async def remove_admin_cb(callback: CallbackQuery, state: FSMContext):
+    if not await is_leader(callback.from_user.id):
+        await callback.answer("Только руководитель.", show_alert=True)
+        return
+    await callback.message.delete()
+    await _ask_nickname_for(callback.message, state, "remove_admin")
+
+@dp.message(AdminNickInput.waiting_nickname)
+async def admin_nickname_handler(message: Message, state: FSMContext, bot: Bot):
+    await _process_nickname(message, state, bot)
+
+@dp.message(AdminReasonInput.waiting_reason)
+async def admin_reason_handler(message: Message, state: FSMContext):
+    await state.update_data(reason=message.text)
+    await message.answer("Введи срок бана (часов или 'permanent'):")
+    await state.set_state(AdminDurationInput.waiting_duration)
+
+@dp.message(AdminDurationInput.waiting_duration)
+async def admin_duration_handler(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    user_id = data['ban_user_id']
+    reason = data['reason']
+    dur = message.text.lower()
+    if dur == "permanent":
+        until = "permanent"
+    else:
+        try:
+            hours = int(dur)
+            until = (datetime.now() + timedelta(hours=hours)).isoformat()
+        except:
+            await message.answer("Неверный формат. Введите число часов или 'permanent'.")
+            return
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("INSERT OR REPLACE INTO bans VALUES (?,?,?)", (user_id, reason, until))
+        await db.commit()
+    await message.answer(f"✅ Пользователь {user_id} забанен до {until}.", reply_markup=main_keyboard())
+    try: await bot.send_message(user_id, f"🚫 Вы были забанены. Причина: {reason}. Срок: {until}")
+    except: pass
+    await state.clear()
+
+@dp.callback_query(F.data == "admin_test_shuffle")
+async def test_shuffle_cb(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id): return
+    await callback.message.delete()
+    await callback.message.answer("Введи ID лобби для тестовой жеребьёвки:")
+    await state.set_state(AdminTestShuffle.waiting_lobby_id)
+
+@dp.message(AdminTestShuffle.waiting_lobby_id)
+async def test_shuffle_process(message: Message, state: FSMContext, bot: Bot):
+    lid = int(message.text)
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT host_id, format, map FROM lobbies WHERE id=?", (lid,))
+        lobby = await cursor.fetchone()
+        if not lobby:
+            await message.answer("Лобби не найдено.")
+            await state.clear()
+            return
+        host_id, fmt, map_name = lobby
+        cursor = await db.execute("SELECT user_id FROM lobby_players WHERE lobby_id=?", (lid,))
+        players = [row[0] for row in await cursor.fetchall()]
+        if len(players) < 2:
+            await message.answer("⚠️ В лобби меньше 2 игроков, тестовая жеребьёвка невозможна.")
+            await state.clear()
+            return
+        random.shuffle(players)
+        half = len(players)//2
+        team1, team2 = players[:half], players[half:]
+        for uid in team1: await db.execute("UPDATE lobby_players SET team=1 WHERE lobby_id=? AND user_id=?", (lid, uid))
+        for uid in team2: await db.execute("UPDATE lobby_players SET team=2 WHERE lobby_id=? AND user_id=?", (lid, uid))
+        await db.execute("UPDATE lobbies SET status='in_progress' WHERE id=?", (lid,))
+        await db.commit()
+
+    teams = {}
+    for uid in team1: teams[uid] = "CT"
+    for uid in team2: teams[uid] = "T"
+    draw_data = {"number": lid, "map": map_name, "format": fmt, "teams": teams, "host_id": host_id}
+    try:
+        img = await generate_draft_image(draw_data, bot)
+        if img:
+            temp_path = save_image_temp(img)
+            bio = FSInputFile(temp_path)
+            await message.answer_photo(bio, caption="Тестовая жеребьёвка")
+            os.unlink(temp_path)
+    except:
+        pass
+    await message.answer("✅ Тестовая жеребьёвка выполнена.", reply_markup=main_keyboard())
+    await state.clear()
+
+@dp.callback_query(F.data == "admin_review_ticket")
+async def review_tickets_cb(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id): return
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute("SELECT id, user_id, type, content FROM tickets WHERE status='open' LIMIT 10")
+        tickets = await cursor.fetchall()
+    if not tickets:
+        await callback.message.edit_text("Нет открытых тикетов.", reply_markup=back_to_menu())
+        return
+    text = "📋 Открытые тикеты:\n"
+    for t in tickets:
+        text += f"#{t[0]} от {t[1]} ({t[2]}): {t[3][:100]}...\n\n"
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Закрыть тикет", callback_data="admin_close_ticket")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_panel_back")]
+    ])
+    await callback.message.edit_text(text, reply_markup=markup)
+
+@dp.callback_query(F.data == "admin_close_ticket")
+async def close_ticket_cb(callback: CallbackQuery, state: FSMContext):
+    await callback.message.answer("Введи номер тикета:")
+    await state.set_state(AdminTicketReview.waiting_ticket_id)
+
+@dp.message(AdminTicketReview.waiting_ticket_id)
+async def close_ticket_process(message: Message, state: FSMContext):
+    if not message.text.isdigit(): await message.answer("Число."); return
+    tid = int(message.text)
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("UPDATE tickets SET status='closed' WHERE id=?", (tid,))
+        await db.commit()
+    await message.answer(f"Тикет #{tid} закрыт.", reply_markup=main_keyboard())
+    await state.clear()
+
+@dp.callback_query(F.data == "admin_panel_back")
+async def back_admin_cb(callback: CallbackQuery):
+    await callback.message.edit_text("Админ-панель", reply_markup=admin_panel_keyboard())
+
+@dp.callback_query(F.data == "main_menu")
+async def go_main_menu_cb(callback: CallbackQuery):
+    await callback.message.delete()
+    await callback.message.answer("Главное меню", reply_markup=main_keyboard())
+
+# ==================== ЗАПУСК ====================
+async def main():
+    await init_db()
+    bot = Bot(token=BOT_TOKEN)
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
     asyncio.run(main())
